@@ -300,6 +300,11 @@ jobs:
           sleep 1
           echo "CACHE_TIMESTAMP=$(date +%s)" >> "${GITHUB_ENV}"
 
+      # Both template_release and template_debug compile with DWARF. `godot-ext`
+      # replaces the final link, so debug information has to already be in the
+      # objects a kit ships -- it cannot be added after compilation. Debug
+      # templates are built the same way because the crashes reported from them
+      # are symbolicated through the same path as store builds.
       - name: Build iOS slice and Relink Kit
         run: |
           mkdir -p release-out ios-slice-stage
@@ -307,6 +312,7 @@ jobs:
             --platform ios \
             --target "${{ matrix.target }}" \
             --arch arm64 \
+            --debug-symbols \
             --extra-flag "ios_simulator=${{ matrix.ios_simulator }}" \
             --extra-flag "cache_path=${SCONS_CACHE_DIR}" \
             --extra-flag "cache_limit=${SCONS_CACHE_LIMIT_GIB}"
@@ -656,6 +662,9 @@ jobs:
           sleep 1
           echo "CACHE_TIMESTAMP=$(date +%s)" >> "${GITHUB_ENV}"
 
+      # Compiled with DWARF for the same reason as iOS. The APK templates
+      # `package-android` produces are unaffected: Gradle strips the libraries
+      # unless `-PdoNotStrip` is set, which CI does not set.
       - name: Build Android slice and Relink Kit
         run: |
           mkdir -p release-out
@@ -663,6 +672,7 @@ jobs:
             --platform android \
             --target "${{ matrix.target }}" \
             --arch "${{ matrix.arch }}" \
+            --debug-symbols \
             --extra-flag "cache_path=${SCONS_CACHE_DIR}" \
             --extra-flag "cache_limit=${SCONS_CACHE_LIMIT_GIB}"
           uv run --project cafecito cafecito-build package-relink-kit \

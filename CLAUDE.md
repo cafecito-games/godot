@@ -196,6 +196,23 @@ selected platforms, packages templates and Relink Kits, and publishes them.
 iOS builds are fail-closed on the Xcode 27 / iOS 27 SDK floor via
 `cafecito-build select-xcode`.
 
+The iOS and Android jobs build with `--debug-symbols` for **both**
+`template_release` and `template_debug`, so the objects in their Relink Kits
+carry DWARF and a crash in a binary relinked from one can be symbolicated.
+Debug information cannot be added after compilation, and `godot-ext` performs
+only the final link, so this is the only place it can be turned on. Extracting
+the dSYM or `.so.debug` from a relinked binary belongs to `godot-ext`. No other
+platform builds with debug symbols. `cafecito/tests/test_release_workflow.py`
+guards both the flag and Android's `-Wl,--build-id` linkflag, which is what an
+ELF debug ID is derived from.
+
+Debug symbols stay in the Relink Kits and are kept out of the export templates,
+which nothing relinks. On Android, Gradle already strips the libraries it
+packages unless `-PdoNotStrip` is set. On iOS there is no such step, so
+`package-ios-template` runs `xcrun strip -S` on each engine archive as it stages
+it into `ios.zip`; without that the published template grows past a gigabyte,
+since an iOS slice is roughly nine times its stripped size once it carries DWARF.
+
 ## How work lands, reporting, and upstreaming
 
 Work lands through pull requests on `cafecito-games/godot`: branch, commit with

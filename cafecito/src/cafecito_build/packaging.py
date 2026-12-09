@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import plistlib
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -128,6 +129,25 @@ def _detect_moltenvk_xcframework(explicit_path: Path | None = None) -> Path:
     )
 
 
+def _copy_static_library_without_debug_symbols(source_library: Path, destination: Path) -> None:
+    """Stage an engine archive into the iOS template with its DWARF removed.
+
+    The iOS slices are compiled with debug symbols so the objects in a Relink Kit
+    can be symbolicated, which makes each archive roughly nine times its stripped
+    size. `ios.zip` is an export template the exporter links against and nothing
+    relinks, so the debug information in it is dead weight -- carrying it grows a
+    published release asset from the low hundreds of MiB to over a gigabyte.
+
+    `-S` removes debug symbols only. A static archive still needs its symbol
+    table, so this must not escalate to a fuller strip. A failure is fatal rather
+    than a warning, because the thing that goes wrong quietly here is publishing
+    the multi-gigabyte archive.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_library, destination)
+    subprocess.run(["xcrun", "strip", "-S", str(destination)], check=True, capture_output=True, text=True)
+
+
 def _normalize_ios_simulator_xcframework(xcframework_directory: Path) -> None:
     legacy_simulator_directory = xcframework_directory / "ios-arm64_x86_64-simulator"
     single_arch_directory = xcframework_directory / "ios-arm64-simulator"
@@ -193,8 +213,7 @@ def package_ios_template_bundle(
 
         for filename, framework_name, slice_directory in required_libraries:
             destination = staging_directory / framework_name / slice_directory / "libgodot.a"
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bin_directory / filename, destination)
+            _copy_static_library_without_debug_symbols(bin_directory / filename, destination)
 
         for entry in sorted(staging_directory.iterdir()):
             if not (entry.name.startswith("libgodot_") and entry.name.endswith(".xcframework")):
@@ -212,8 +231,7 @@ def package_ios_template_bundle(
                 source_library = bin_directory / f"{module_stem}.ios.{scons_target}.arm64{suffix}.a"
                 if source_library.is_file():
                     destination = entry / slice_directory / f"{module_stem}.a"
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source_library, destination)
+                    _copy_static_library_without_debug_symbols(source_library, destination)
 
         if single_arch_arm64_simulator:
             for framework_name in ("libgodot.ios.release.xcframework", "libgodot.ios.debug.xcframework"):
