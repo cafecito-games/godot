@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import plistlib
+import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from cafecito_build.cli import build_argument_parser
 from cafecito_build.packaging import package_ios_template_bundle
+
+
+def _record_strip_calls(recorded: list[list[str]]):
+    """Stand in for `strip`, recording its arguments instead of running it."""
+
+    def fake_run(command, *args, **kwargs):
+        recorded.append([str(part) for part in command])
+        return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
+
+    return fake_run
 
 
 def _create_fake_ios_skeleton(repo_root: Path) -> None:
@@ -74,12 +86,13 @@ class PackageIosTemplateBundleTest(unittest.TestCase):
             moltenvk = _create_fake_moltenvk(root)
             output_zip = root / "out" / "ios.zip"
 
-            result = package_ios_template_bundle(
-                repo_root,
-                bin_dir,
-                output_zip,
-                moltenvk_xcframework=moltenvk,
-            )
+            with patch("cafecito_build.packaging.subprocess.run", _record_strip_calls([])):
+                result = package_ios_template_bundle(
+                    repo_root,
+                    bin_dir,
+                    output_zip,
+                    moltenvk_xcframework=moltenvk,
+                )
 
             self.assertEqual(result, output_zip)
             with zipfile.ZipFile(output_zip, "r") as archive:
@@ -118,6 +131,77 @@ class PackageIosTemplateBundleTest(unittest.TestCase):
                     root / "out" / "ios.zip",
                     moltenvk_xcframework=moltenvk,
                 )
+
+    def test_strips_debug_symbols_from_staged_engine_archives(self) -> None:
+        """ios.zip must not carry DWARF.
+
+        The engine archives are compiled with debug symbols so the Relink Kits can
+        be symbolicated, which makes each one roughly nine times its stripped size.
+        `ios.zip` is a published export template that nothing relinks, so it keeps
+        only what the exporter links against. MoltenVK is third-party and is left
+        exactly as the Vulkan SDK shipped it.
+        """
+        with tempfile.TemporaryDirectory() as temporary_root:
+            root = Path(temporary_root)
+            repo_root = root / "repo"
+            bin_dir = repo_root / "bin"
+            _create_fake_ios_skeleton(repo_root)
+            _create_fake_ios_slices(bin_dir)
+            moltenvk = _create_fake_moltenvk(root)
+
+            recorded: list[list[str]] = []
+            with patch("cafecito_build.packaging.subprocess.run", _record_strip_calls(recorded)):
+                package_ios_template_bundle(
+                    repo_root,
+                    bin_dir,
+                    root / "out" / "ios.zip",
+                    moltenvk_xcframework=moltenvk,
+                )
+
+            self.assertTrue(recorded, "no archive was stripped")
+            for command in recorded:
+                self.assertEqual(command[:2], ["xcrun", "strip"])
+                self.assertIn("-S", command, f"strip must remove debug symbols only: {command}")
+
+            stripped = [Path(command[-1]) for command in recorded]
+            self.assertEqual(
+                sorted(path.name for path in stripped),
+                [
+                    "libgodot.a",
+                    "libgodot.a",
+                    "libgodot.a",
+                    "libgodot.a",
+                    "libgodot_camera.a",
+                    "libgodot_camera.a",
+                ],
+            )
+            self.assertFalse(
+                [path for path in stripped if "MoltenVK" in str(path)],
+                "MoltenVK is third-party and must be shipped untouched",
+            )
+
+    def test_fails_closed_when_stripping_fails(self) -> None:
+        """A strip failure must not silently publish a multi-gigabyte ios.zip."""
+
+        def failing_run(command, *args, **kwargs):
+            raise subprocess.CalledProcessError(1, command, stderr="strip: bad archive")
+
+        with tempfile.TemporaryDirectory() as temporary_root:
+            root = Path(temporary_root)
+            repo_root = root / "repo"
+            bin_dir = repo_root / "bin"
+            _create_fake_ios_skeleton(repo_root)
+            _create_fake_ios_slices(bin_dir)
+            moltenvk = _create_fake_moltenvk(root)
+
+            with patch("cafecito_build.packaging.subprocess.run", failing_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    package_ios_template_bundle(
+                        repo_root,
+                        bin_dir,
+                        root / "out" / "ios.zip",
+                        moltenvk_xcframework=moltenvk,
+                    )
 
     def test_cli_parses_package_ios_template_arguments(self) -> None:
         parser = build_argument_parser()

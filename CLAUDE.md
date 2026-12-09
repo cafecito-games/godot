@@ -206,6 +206,13 @@ platform builds with debug symbols. `cafecito/tests/test_release_workflow.py`
 guards both the flag and Android's `-Wl,--build-id` linkflag, which is what an
 ELF debug ID is derived from.
 
+Debug symbols stay in the Relink Kits and are kept out of the export templates,
+which nothing relinks. On Android, Gradle already strips the libraries it
+packages unless `-PdoNotStrip` is set. On iOS there is no such step, so
+`package-ios-template` runs `xcrun strip -S` on each engine archive as it stages
+it into `ios.zip`; without that the published template grows past a gigabyte,
+since an iOS slice is roughly nine times its stripped size once it carries DWARF.
+
 ## How work lands, reporting, and upstreaming
 
 Work lands through pull requests on `cafecito-games/godot`: branch, commit with
