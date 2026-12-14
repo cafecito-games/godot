@@ -153,6 +153,15 @@ surrounding upstream style and keep the diff minimal enough to rebase.
 - `cafecito_ext_library=<path/to/lib.a>` — replace the default extension archive
   with a prebuilt private one.
 
+On Windows, MinGW archives everything thin (`platform/windows/detect.py` appends
+`--thin` to `ARFLAGS` whenever `ar` supports it), so an engine `.a` holds member
+paths instead of member bytes. `relink_kit.py` follows those paths and copies the
+objects into the kit beside their archive — most of them climb out of it, as
+`../thirdparty/...`. Without that, a Windows kit is an index of 54 archives and
+none of the 1643 objects they name: it weighs 1 MiB against the 35 MiB of the
+comparable Linux kit, and the relink dies with `error opening thin archive
+member`.
+
 **Extension and security seams** — `core/extension/cafecito_extensions.h` and
 `core/crypto/cafecito_security.h` declare a small C++ namespace contract
 (`CafecitoExtensions`, `CafecitoSecurity`) that the engine calls into for
