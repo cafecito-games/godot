@@ -37,6 +37,7 @@
 #include "gdscript_utility_functions.h"
 
 #include "core/config/engine.h"
+#include "core/extension/cafecito_extensions.h"
 #include "core/io/compression.h"
 #include "core/io/marshalls.h"
 #include "core/io/resource_loader.h"
@@ -340,6 +341,7 @@ struct DecodedGlobalStore {
 } // namespace
 
 class GDScriptBytecodeLoader::LoadContext {
+	const CafecitoExtensions::BytecodeProfile *profile = CafecitoExtensions::bytecode_profile;
 	BytecodeReader reader;
 	Vector<uint8_t> decompressed_payload;
 	GDScriptBytecodeExternalResolver *resolver = nullptr;
@@ -1394,7 +1396,7 @@ class GDScriptBytecodeLoader::LoadContext {
 			if (error != OK) {
 				return error;
 			}
-			function->code.write[index] = word;
+			function->code.write[index] = profile ? static_cast<int32_t>(profile->decode_word(static_cast<uint32_t>(word))) : word;
 		}
 		function->_code_size = static_cast<int>(code_size);
 		function->_code_ptr = function->code.ptrw();
@@ -2269,13 +2271,14 @@ public:
 			reader(p_buffer, r_error_message), resolver(p_resolver) {}
 
 	Error read_header_and_flags(GDScriptBytecodeLoader::HeaderInfo &r_header) {
-		uint8_t magic[4] = {};
-		Error error = reader.read_raw(magic, 4);
+		uint8_t magic[16] = {};
+		const size_t magic_size = profile ? sizeof(profile->id) : sizeof(MAGIC);
+		Error error = reader.read_raw(magic, magic_size);
 		if (error != OK) {
 			return error;
 		}
-		if (memcmp(magic, MAGIC, 4) != 0) {
-			return reader.fail(ERR_FILE_CORRUPT, "Invalid GDScript bytecode magic bytes.");
+		if (memcmp(magic, profile ? profile->id : MAGIC, magic_size) != 0) {
+			return reader.fail(ERR_FILE_CORRUPT, "Invalid GDScript bytecode magic bytes or incompatible protection profile.");
 		}
 
 		error = reader.read_u32(r_header.format_version);
@@ -2370,6 +2373,18 @@ public:
 
 	Error prepare_payload(const GDScriptBytecodeLoader::HeaderInfo &p_header) {
 		if (p_header.compression_mode == COMPRESSION_NONE) {
+			if (profile) {
+				const size_t size = reader.remaining();
+				if (size > MAX_UNCOMPRESSED_PAYLOAD_BYTES || decompressed_payload.resize(size) != OK) {
+					return reader.fail(ERR_OUT_OF_MEMORY, "Protected bytecode exceeds decode budget.");
+				}
+				Error err = reader.read_raw(decompressed_payload.ptrw(), size);
+				if (err != OK) {
+					return err;
+				}
+				profile->decode_payload(decompressed_payload.ptrw(), size);
+				reader.reset(decompressed_payload);
+			}
 			return OK;
 		}
 		if (p_header.compression_mode != COMPRESSION_ZSTD) {
@@ -2390,6 +2405,9 @@ public:
 			return reader.fail(ERR_FILE_CORRUPT, vformat("Failed to decompress zstd GDScript bytecode payload (expected %d bytes).", p_header.uncompressed_payload_size));
 		}
 
+		if (profile) {
+			profile->decode_payload(decompressed_payload.ptrw(), decompressed_payload.size());
+		}
 		reader.reset(decompressed_payload);
 		return OK;
 	}

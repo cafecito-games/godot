@@ -42,6 +42,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/extension/cafecito_extensions.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -309,6 +310,35 @@ static size_t find_section_offset(const Vector<uint8_t> &p_buffer, GDScriptBytec
 }
 
 TEST_SUITE("[Modules][GDScript][Bytecode]") {
+	TEST_CASE("Private bytecode profiles round-trip and reject mismatched headers") {
+		Ref<GDScript> script = compile_source("extends RefCounted\nfunc ping() -> int:\n\treturn 42\n");
+		const Vector<uint8_t> plain = export_script_bytes(script);
+		struct RestoreProfile {
+			const CafecitoExtensions::BytecodeProfile *previous = CafecitoExtensions::bytecode_profile;
+			~RestoreProfile() { CafecitoExtensions::bytecode_profile = previous; }
+		} restore;
+		auto transform_word = [](uint32_t p_word) { return ~p_word; };
+		auto transform_payload = [](uint8_t *p_data, uint32_t p_size) {
+			for (uint32_t i = 0; i < p_size; i++) {
+				p_data[i] ^= 0x80;
+			}
+		};
+		CafecitoExtensions::BytecodeProfile profile = { { 'T', 'E', 'S', 'T' }, transform_word, transform_word, transform_payload, transform_payload };
+		CafecitoExtensions::bytecode_profile = &profile;
+		CHECK(GDScriptBytecodeLoader::check_header(plain) != OK);
+		for (auto mode : { GDScriptBytecodeFormat::COMPRESSION_NONE, GDScriptBytecodeFormat::COMPRESSION_ZSTD }) {
+			GDScriptBytecodeExporter::Options options;
+			options.compression_mode = mode;
+			const Vector<uint8_t> bytes = export_script_bytes(script, options);
+			CHECK(load_script_bytes(bytes)->has_method("ping"));
+			Vector<String> dependencies;
+			CHECK(GDScriptBytecodeLoader::read_dependencies(bytes, dependencies) == OK);
+			profile.id[15]++;
+			CHECK(GDScriptBytecodeLoader::check_header(bytes) != OK);
+			profile.id[15]--;
+		}
+	}
+
 	TEST_CASE("Header and ABI compatibility guard rejects all mismatches") {
 		Ref<GDScript> script = compile_source("extends RefCounted\nfunc ping() -> int:\n\treturn 42\n");
 		const Vector<uint8_t> valid_bytes = export_script_bytes(script);

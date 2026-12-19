@@ -38,10 +38,12 @@
 #include "../gdscript_export_compile_session.h"
 #include "../gdscript_tokenizer_buffer.h"
 
+#include "core/extension/cafecito_extensions.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_memory.h"
 #include "core/io/resource_format_binary.h"
 #include "core/object/class_db.h"
+#include "core/os/os.h"
 #include "scene/resources/resource_format_text.h"
 
 namespace {
@@ -196,6 +198,21 @@ void EditorExportGDScript::_export_begin(const HashSet<String> &p_features, bool
 	const Ref<EditorExportPreset> &preset = get_export_preset();
 	if (preset.is_valid()) {
 		script_mode = preset->get_script_export_mode();
+	}
+
+	const auto *profile = CafecitoExtensions::bytecode_profile;
+	const String expected = OS::get_singleton()->get_environment("CAFECITO_EXPECTED_BYTECODE_ID");
+	if (!expected.is_empty() && (!profile || String::hex_encode_buffer(profile->id, sizeof(profile->id)) != expected)) {
+		fail_export(ERR_UNCONFIGURED, TTR("Compiled Script Export"), TTR("The editor does not match the requested bytecode profile."));
+		return;
+	}
+	if (profile && !_is_compiled_bytecode_mode(script_mode)) {
+		fail_export(ERR_UNCONFIGURED, TTR("Compiled Script Export"), TTR("Private bytecode requires a compiled script export mode."));
+		return;
+	}
+	if (profile && !p_debug && (preset.is_null() || !preset->get_enc_pck() || preset->get_enc_in_filter().strip_edges() != "*" || !preset->get_enc_ex_filter().strip_edges().is_empty())) {
+		fail_export(ERR_UNCONFIGURED, TTR("Compiled Script Export"), TTR("Protected releases require PCK encryption for all files without exclusions."));
+		return;
 	}
 
 	if (_is_compiled_bytecode_mode(script_mode)) {
