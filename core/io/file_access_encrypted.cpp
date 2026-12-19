@@ -31,6 +31,7 @@
 #include "file_access_encrypted.h"
 
 #include "core/crypto/cafecito_security_godot.h"
+#include "core/crypto/crypto.h"
 #include "core/variant/variant.h"
 
 CryptoCore::RandomGenerator *FileAccessEncrypted::_fae_static_rng = nullptr;
@@ -134,6 +135,28 @@ Error FileAccessEncrypted::open_and_parse_password(Ref<FileAccess> p_base, const
 }
 
 Error FileAccessEncrypted::open_internal(const String &p_path, int p_mode_flags) {
+	return OK;
+}
+
+Error FileAccessEncrypted::set_pack_iv(const String &p_context) {
+	ERR_FAIL_COND_V(!writing || file.is_null(), ERR_UNCONFIGURED);
+	Ref<HMACContext> mac = Ref<HMACContext>(HMACContext::create());
+	ERR_FAIL_COND_V(mac.is_null(), ERR_UNAVAILABLE);
+	Error err = mac->start(HashingContext::HASH_SHA256, key);
+	ERR_FAIL_COND_V(err != OK, err);
+	err = mac->update(("cafecito-pck-iv-v1/" + p_context).to_utf8_buffer());
+	ERR_FAIL_COND_V(err != OK, err);
+	PackedByteArray delimiter;
+	delimiter.push_back(0);
+	err = mac->update(delimiter);
+	ERR_FAIL_COND_V(err != OK, err);
+	if (!data.is_empty()) {
+		err = mac->update(data);
+		ERR_FAIL_COND_V(err != OK, err);
+	}
+	PackedByteArray digest = mac->finish();
+	ERR_FAIL_COND_V(digest.size() != 32, FAILED);
+	iv = digest.slice(0, 16);
 	return OK;
 }
 

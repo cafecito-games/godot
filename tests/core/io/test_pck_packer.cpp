@@ -45,6 +45,18 @@ TEST_FORCE_LINK(test_pck_packer)
 
 namespace TestPCKPacker {
 
+TEST_CASE("[PCKPacker] Protected export fails before opening the destination without a provider") {
+	if (CafecitoSecurity::force_encrypt_pck_directory()) {
+		return;
+	}
+	PCKPacker packer;
+	const String path = TestUtils::get_temp_path("missing_pack_provider.pck");
+	ERR_PRINT_OFF;
+	CHECK(packer.pck_start_protected(path) == ERR_UNCONFIGURED);
+	ERR_PRINT_ON;
+	CHECK_FALSE(FileAccess::exists(path));
+}
+
 TEST_CASE("[PCKPacker] Pack an empty PCK file") {
 	PCKPacker pck_packer;
 	const String output_pck_path = TestUtils::get_temp_path("output_empty.pck");
