@@ -560,6 +560,7 @@ void Main::print_help(const char *p_binary) {
 	print_help_title("General options");
 	print_help_option("-h, --help", "Display this help message.\n");
 	print_help_option("--version", "Display the version string.\n");
+	print_help_option("--bytecode-profile", "Display the compiled script profile identifier and exit.\n");
 	print_help_option("--key-fingerprint", "Display the PCK encryption key fingerprint (SHA-256) and exit.\n");
 	print_help_option("-v, --verbose", "Use verbose stdout mode.\n");
 	print_help_option("--quiet", "Quiet mode, silences stdout messages. Errors are still displayed.\n");
@@ -1227,6 +1228,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		} else if (arg == "--version") {
 			print_line(get_full_version_string());
 			exit_err = ERR_HELP; // Hack to force an early exit in `main()` with a success code.
+			goto error;
+
+		} else if (arg == "--bytecode-profile") {
+			const auto *profile = CafecitoExtensions::bytecode_profile;
+			print_line(profile ? String::hex_encode_buffer(profile->id, sizeof(profile->id)) : String("default"));
+			exit_err = ERR_HELP;
 			goto error;
 
 		} else if (arg == "--key-fingerprint") {

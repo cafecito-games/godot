@@ -33,6 +33,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
+#include "core/extension/cafecito_extensions.h"
 #include "core/extension/gdextension.h"
 #include "core/io/delta_encoding.h"
 #include "core/io/dir_access.h"
@@ -46,6 +47,7 @@
 #include "core/io/zip_io.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
+#include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "core/os/shared_object.h"
 #include "core/string/translation.h"
@@ -1177,6 +1179,11 @@ String EditorExportPlatform::_get_script_encryption_key(const Ref<EditorExportPr
 Vector<uint8_t> EditorExportPlatform::_get_script_encryption_key_bytes(const Ref<EditorExportPreset> &p_preset) {
 	Vector<uint8_t> key;
 	String script_key = _get_script_encryption_key(p_preset);
+	if (CafecitoExtensions::bytecode_profile && script_key.is_empty()) {
+		key.resize(32);
+		memcpy(key.ptrw(), script_encryption_key, 32);
+		return key;
+	}
 	if (script_key.length() == 64) {
 		key.resize(32);
 		for (int i = 0; i < 32; i++) {
@@ -1431,6 +1438,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 		// Get encryption key.
 		key = _get_script_encryption_key_bytes(p_preset);
+		ERR_FAIL_COND_V_MSG(CafecitoExtensions::bytecode_profile && (key.size() != 32 || memcmp(key.ptr(), script_encryption_key, 32) != 0), ERR_UNCONFIGURED, "The export key must match the protected editor.");
 	}
 
 	EditorExportSaveProxy save_proxy(p_save_func, p_remove_func != nullptr);

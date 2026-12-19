@@ -68,5 +68,13 @@
 				Creates a new PCK file at the file path [param pck_path]. The [code].pck[/code] file extension isn't added automatically, so it should be part of [param pck_path] (even though it's not required).
 			</description>
 		</method>
+		<method name="pck_start_protected">
+			<return type="int" enum="Error" />
+			<param index="0" name="pck_path" type="String" />
+			<param index="1" name="alignment" type="int" default="32" />
+			<description>
+				Starts a reproducible pack with the private provider's embedded key. Encrypts the directory and every file regardless of the per-file flag. Returns [constant ERR_UNCONFIGURED] without a configured provider. Identical content at the same path produces identical ciphertext across builds.
+			</description>
+		</method>
 	</methods>
 </class>

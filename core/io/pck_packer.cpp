@@ -35,6 +35,7 @@
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
 #include "core/object/class_db.h"
+#include "core/object/script_language.h"
 #include "core/version.h"
 
 static int _get_pad(int p_alignment, int p_n) {
@@ -48,6 +49,7 @@ static int _get_pad(int p_alignment, int p_n) {
 }
 
 void PCKPacker::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("pck_start_protected", "pck_path", "alignment"), &PCKPacker::pck_start_protected, DEFVAL(32));
 	ClassDB::bind_method(D_METHOD("pck_start", "pck_path", "alignment", "key", "encrypt_directory"), &PCKPacker::pck_start, DEFVAL(32), DEFVAL("0000000000000000000000000000000000000000000000000000000000000000"), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("add_file", "target_path", "source_path", "encrypt"), &PCKPacker::add_file, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("add_file_from_buffer", "target_path", "data", "encrypt"), &PCKPacker::add_file_from_buffer, DEFVAL(false));
@@ -84,6 +86,21 @@ Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const Stri
 		}
 		key.write[i] = v;
 	}
+	return _start(p_pck_path, p_alignment, false, p_encrypt_directory);
+}
+
+Error PCKPacker::pck_start_protected(const String &p_path, int p_alignment) {
+	ERR_FAIL_COND_V(file.is_valid(), ERR_ALREADY_IN_USE);
+	ERR_FAIL_COND_V(p_alignment <= 0, ERR_INVALID_PARAMETER);
+	const uint8_t empty_key[32] = {};
+	ERR_FAIL_COND_V_MSG(!CafecitoSecurity::force_encrypt_pck_directory() || memcmp(script_encryption_key, empty_key, 32) == 0, ERR_UNCONFIGURED, "Protected packs require a configured private provider.");
+	key.resize(32);
+	memcpy(key.ptrw(), script_encryption_key, 32);
+	return _start(p_path, p_alignment, true, true);
+}
+
+Error PCKPacker::_start(const String &p_pck_path, int p_alignment, bool p_protected, bool p_encrypt_directory) {
+	protected_pack = p_protected;
 	enc_dir = p_encrypt_directory;
 
 	file = FileAccess::open(p_pck_path, FileAccess::WRITE);
@@ -182,12 +199,12 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 			pf.md5.write[i] = hash[i];
 		}
 	}
-	pf.encrypted = p_encrypt;
+	pf.encrypted = protected_pack || p_encrypt;
 
 	Ref<FileAccess> ftmp = file;
 
 	Ref<FileAccessEncrypted> fae;
-	if (p_encrypt) {
+	if (pf.encrypted) {
 		fae.instantiate();
 		ERR_FAIL_COND_V(fae.is_null(), ERR_CANT_CREATE);
 
@@ -196,7 +213,11 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 		ftmp = fae;
 	}
 
-	ftmp->store_buffer(p_data);
+	ERR_FAIL_COND_V(!ftmp->store_buffer(p_data), ERR_FILE_CANT_WRITE);
+	if (protected_pack) {
+		Error err = fae->set_pack_iv("file/" + pf.path);
+		ERR_FAIL_COND_V(err != OK, err);
+	}
 
 	if (fae.is_valid()) {
 		ftmp.unref();
@@ -273,6 +294,10 @@ Error PCKPacker::flush(bool p_verbose) {
 	}
 
 	if (fae.is_valid()) {
+		if (protected_pack) {
+			Error err = fae->set_pack_iv("directory");
+			ERR_FAIL_COND_V(err != OK, err);
+		}
 		fhead.unref();
 		fae.unref();
 	}

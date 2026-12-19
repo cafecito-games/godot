@@ -36,6 +36,7 @@
 #include "gdscript_utility_callable.h"
 
 #include "core/config/engine.h"
+#include "core/extension/cafecito_extensions.h"
 #include "core/io/compression.h"
 #include "core/io/marshalls.h"
 #include "core/object/class_db.h"
@@ -151,6 +152,7 @@ public:
 } // namespace
 
 class GDScriptBytecodeExporter::ExportContext {
+	const CafecitoExtensions::BytecodeProfile *profile = CafecitoExtensions::bytecode_profile;
 	const GDScript *root_script = nullptr;
 	GDScriptBytecodeExporter::Options options;
 	String *error_message = nullptr;
@@ -791,7 +793,8 @@ class GDScriptBytecodeExporter::ExportContext {
 
 		r_writer.write_u32(static_cast<uint32_t>(sanitized_code.size()));
 		for (int index = 0; index < sanitized_code.size(); index++) {
-			r_writer.write_i32(sanitized_code[index]);
+			const uint32_t word = static_cast<uint32_t>(sanitized_code[index]);
+			r_writer.write_u32(profile ? profile->encode_word(word) : word);
 		}
 
 		r_writer.write_u32(static_cast<uint32_t>(p_function->_default_arg_count));
@@ -1105,7 +1108,11 @@ public:
 
 		// Assemble final container: Header -> ScriptFlags -> CompressionEnvelope -> Payload.
 		BytecodeWriter output;
-		output.write_raw(MAGIC, 4);
+		if (profile) {
+			output.write_raw(profile->id, sizeof(profile->id));
+		} else {
+			output.write_raw(MAGIC, 4);
+		}
 		output.write_u32(FORMAT_VERSION);
 		output.write_raw(GDSCRIPT_BYTECODE_ABI_ID, 16);
 		output.write_u8(static_cast<uint8_t>(sizeof(real_t)));
@@ -1126,7 +1133,13 @@ public:
 		}
 		output.write_u32(script_flags);
 
-		const Vector<uint8_t> &payload_bytes = payload.get_bytes();
+		Vector<uint8_t> payload_bytes = payload.get_bytes();
+		if (profile) {
+			if (payload_bytes.is_empty() || uint64_t(payload_bytes.size()) > MAX_UNCOMPRESSED_PAYLOAD_BYTES) {
+				return fail(ERR_INVALID_DATA, "Protected payload exceeds decode budget.");
+			}
+			profile->encode_payload(payload_bytes.ptrw(), payload_bytes.size());
+		}
 		if (options.compression_mode == COMPRESSION_NONE) {
 			output.write_u8(COMPRESSION_NONE);
 			output.write_u32(0);
