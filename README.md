@@ -116,6 +116,13 @@ upstream.
 - **Multi-platform CI on free runners** — Android, iOS, Linux, macOS, Windows,
   and Web builds plus a release workflow that publishes templates and Relink
   Kits.
+- **Windows x86_64 symbols** — MinGW release jobs build both templates with
+  `--debug-symbols --extra-flag debug_paths_relative=yes`. Run
+  `uv run --project cafecito cafecito-build package-windows-template --target template_release --output-dir release-out`
+  (or select `template_debug`) after building the matching Relink Kit target.
+  `windows-<target>.zip` contains just the stripped EXE. Keep the corresponding
+  `windows-<target>-native-symbols.zip` for symbolication. Each final link needs
+  its own `.exe.debug` with the same CodeView ID. Repeat the split after relinking.
 - **Extension and security seams** — a small set of hook points
   (`CafecitoExtensions`, `CafecitoSecurity`) that let a private static library
   be linked into the engine to customize pack/encryption behavior. The default

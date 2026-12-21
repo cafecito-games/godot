@@ -934,12 +934,14 @@ jobs:
             --platform windows \
             --target "${{ matrix.target }}" \
             --arch x86_64 \
+            --debug-symbols \
+            --extra-flag debug_paths_relative=yes \
             --extra-flag use_mingw=yes \
             --extra-flag d3d12=no \
             --extra-flag "cache_path=${SCONS_CACHE_DIR}" \
             --extra-flag "cache_limit=${SCONS_CACHE_LIMIT_GIB}"
-          x86_64-w64-mingw32-strip "bin/godot.windows.${{ matrix.target }}.x86_64.exe"
-          (cd bin && zip -q "../release-out/windows-${{ matrix.target }}.zip" "godot.windows.${{ matrix.target }}.x86_64.exe")
+          uv run --project cafecito cafecito-build package-windows-template \
+            --target "${{ matrix.target }}" --output-dir release-out
           uv run --project cafecito cafecito-build package-relink-kit \
             --manifest "bin/godot.windows.${{ matrix.target }}.x86_64.exe.relink.json" \
             --output-dir release-out

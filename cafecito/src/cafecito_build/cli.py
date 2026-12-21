@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
 from cafecito_build.apple_libgodot import build_apple_libgodot_slices, package_apple_libgodot_sdk
@@ -21,6 +23,7 @@ from cafecito_build.packaging import (
 )
 from cafecito_build.relink_kit import package_relink_kit
 from cafecito_build.scons import BuildRequest, run_scons_build
+from cafecito_build.windows_symbols import extract_windows_debug_symbols
 
 
 def _default_repository_root() -> Path:
@@ -73,6 +76,23 @@ def _command_package_relink_kit(arguments: argparse.Namespace) -> int:
         create_archive=not arguments.directory_only,
     )
     print(f"[cafecito-build] Relink Kit written to: {result_path}")
+    return 0
+
+
+def _command_package_windows_template(arguments: argparse.Namespace) -> int:
+    root = Path(arguments.repo_root).resolve()
+    output = Path(arguments.output_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    # Preserve the original SCons output for incremental builds and kit packaging.
+    with tempfile.TemporaryDirectory(dir=output) as work:
+        binary = Path(work) / f"godot.windows.{arguments.target}.x86_64.exe"
+        shutil.copy2(root / "bin" / binary.name, binary)
+        companion = extract_windows_debug_symbols(binary)
+        for source, suffix in ((binary, ""), (companion, "-native-symbols")):
+            archive = Path(work) / f"windows-{arguments.target}{suffix}.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+                bundle.write(source, source.name)
+            archive.replace(output / archive.name)
     return 0
 
 
@@ -141,9 +161,7 @@ def _command_build_apple_libgodot(arguments: argparse.Namespace) -> int:
         arguments.configuration,
         relink_kit=not arguments.no_relink_kit,
         jobs=arguments.jobs,
-        kit_output_directory=(
-            Path(arguments.kit_output_dir).resolve() if arguments.kit_output_dir else None
-        ),
+        kit_output_directory=(Path(arguments.kit_output_dir).resolve() if arguments.kit_output_dir else None),
         extra_flags=tuple(arguments.extra_flag or ()),
         slice_names=tuple(arguments.slice) if arguments.slice else None,
     )
@@ -225,6 +243,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
     kit_parser.add_argument("--output-dir", default="bin/relink-kits", help="Destination directory for Relink Kit")
     kit_parser.add_argument("--directory-only", action="store_true", help="Leave kit uncompressed as a directory")
     kit_parser.set_defaults(handler=_command_package_relink_kit)
+
+    windows_parser = subparsers.add_parser("package-windows-template", help="Split and package a MinGW template")
+    windows_parser.add_argument("--target", required=True, choices=("template_release", "template_debug"))
+    windows_parser.add_argument("--output-dir", required=True)
+    windows_parser.set_defaults(handler=_command_package_windows_template)
 
     macos_zip_parser = subparsers.add_parser("package-macos-template", help="Create macos.zip from built templates")
     macos_zip_parser.add_argument("--release-binary", required=True, help="Path to macOS release template binary")
