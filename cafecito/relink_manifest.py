@@ -78,7 +78,9 @@ def _format_cppdefines(env) -> list[str]:
     return defines
 
 
-def _classify_libraries(env, repo_root: Path, default_ext_lib_path: Path | None) -> tuple[list[str], list[str], str | None]:
+def _classify_libraries(
+    env, repo_root: Path, default_ext_lib_path: Path | None
+) -> tuple[list[str], list[str], str | None]:
     internal_static_libs: list[str] = []
     external_libs: list[str] = []
     default_ext_rel: str | None = None
@@ -144,15 +146,14 @@ def _collect_compile_metadata(env, target_filename: str = "") -> dict[str, Any]:
             continue
         if token in ("-c", "-g", "-g1", "-g2", "-g3"):
             continue
+        if env.get("platform") == "windows" and token.startswith(("-gdwarf-", "-ffile-prefix-map=")):
+            # Debug options and checkout paths belong to the engine build only.
+            continue
         kept_flags.append(token)
 
     android_ndk_root = str(env.get("ANDROID_NDK_ROOT", "")).rstrip("/")
     android_ndk_version = Path(android_ndk_root).name if android_ndk_root else ""
-    is_ios_simulator = bool(
-        env.get("simulator")
-        or env.get("ios_simulator")
-        or ".simulator." in target_filename
-    )
+    is_ios_simulator = bool(env.get("simulator") or env.get("ios_simulator") or ".simulator." in target_filename)
 
     return {
         "cxx": cxx,
@@ -201,7 +202,9 @@ def write_relink_manifest(target, source, env) -> None:
         linker = " ".join(_normalize_sdk_tokens(shlex.split(raw_linker), env)) if raw_linker else ""
         link_flags = _normalize_sdk_tokens(_flatten_strings(env, env.get("LINKFLAGS", [])), env)
 
-    frameworks = [str(env.subst(str(fw))).strip() for fw in _flatten_raw_items(env.get("FRAMEWORKS", [])) if str(fw).strip()]
+    frameworks = [
+        str(env.subst(str(fw))).strip() for fw in _flatten_raw_items(env.get("FRAMEWORKS", [])) if str(fw).strip()
+    ]
     framework_paths = _normalize_sdk_tokens(_flatten_strings(env, env.get("FRAMEWORKPATH", [])), env)
     lib_paths = _normalize_sdk_tokens(_flatten_strings(env, env.get("LIBPATH", [])), env)
 

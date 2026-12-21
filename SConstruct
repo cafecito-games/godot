@@ -880,6 +880,17 @@ else:
             # Emscripten linker needs debug symbols options too.
             env.AppendUnique(LINKFLAGS=["-gdwarf-4"])
             env.AppendUnique(LINKFLAGS=["-g3"])
+        elif (
+            env["cafecito_relink_kit"]
+            and env["platform"] == "windows"
+            and env["arch"] == "x86_64"
+            and env["target"].startswith("template_")
+            and not env["use_llvm"]
+        ):
+            # Keep function and line DWARF in the kit without full type data. Large PE
+            # images trigger the upstream automatic split before release packaging.
+            env.AppendUnique(CCFLAGS=["-g1"])
+            env.AppendUnique(LINKFLAGS=["-Wl,--build-id,--no-insert-timestamp"])
         elif env.dev_build:
             env.AppendUnique(CCFLAGS=["-g3"])
         else:

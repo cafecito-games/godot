@@ -1,13 +1,7 @@
-"""Guards the release workflow invariants that native-crash symbolication depends on.
+"""Guard the build and packaging steps required for native crash symbolication.
 
-Server-side symbolication resolves an engine frame by matching the crashing
-image's debug ID to DWARF from an uploaded debug file. DWARF cannot be added
-after compilation, and `godot-ext` only performs the final link against the
-prebuilt objects a Relink Kit ships -- so if these builds ever compile without
-debug symbols again, every engine frame in an iOS or Android crash report
-silently degrades to a hex address. The same is true of the ELF build ID that an
-Android debug ID is derived from. Both are one-line settings that nothing else
-in the build fails without, which is why they are asserted here.
+Relink Kits must contain engine DWARF from compilation. Each final Windows
+link needs its own companion, even when both links use the same kit.
 """
 
 from __future__ import annotations
@@ -20,7 +14,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 RELEASE_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/release.yml"
 ANDROID_DETECT = REPOSITORY_ROOT / "platform/android/detect.py"
 
-SYMBOLICATED_JOBS = ("build-ios", "build-android")
+SYMBOLICATED_JOBS = ("build-ios", "build-android", "build-windows")
 
 
 def _job_blocks(workflow_text: str) -> dict[str, str]:
@@ -53,16 +47,22 @@ def _build_invocations(job_body: str) -> list[str]:
 
 
 class ReleaseWorkflowDebugSymbolsTest(unittest.TestCase):
-    """iOS and Android Relink Kits must be compiled with DWARF."""
+    """iOS, Android and Windows Relink Kits must be compiled with DWARF."""
 
     def setUp(self) -> None:
         self.jobs = _job_blocks(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_windows_packages_each_final_link(self) -> None:
+        body = self.jobs["build-windows"]
+        self.assertIn("cafecito-build package-windows-template", body)
+        self.assertIn("cafecito-build package-relink-kit", body)
+        self.assertNotIn("mingw32-strip", body)
 
     def test_symbolicated_jobs_exist(self) -> None:
         for job_name in SYMBOLICATED_JOBS:
             self.assertIn(job_name, self.jobs, f"{job_name} is no longer a release job")
 
-    def test_ios_and_android_builds_request_debug_symbols(self) -> None:
+    def test_builds_request_debug_symbols(self) -> None:
         for job_name in SYMBOLICATED_JOBS:
             invocations = _build_invocations(self.jobs[job_name])
             self.assertTrue(invocations, f"{job_name} no longer runs `cafecito-build build`")
