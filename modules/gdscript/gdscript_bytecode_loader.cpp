@@ -2278,7 +2278,11 @@ public:
 			return error;
 		}
 		if (memcmp(magic, profile ? profile->id : MAGIC, magic_size) != 0) {
+#ifdef DEBUG_ENABLED
 			return reader.fail(ERR_FILE_CORRUPT, "Invalid GDScript bytecode magic bytes or incompatible protection profile.");
+#else
+			return reader.fail(ERR_FILE_CORRUPT, "Incompatible compiled script header.");
+#endif
 		}
 
 		error = reader.read_u32(r_header.format_version);
@@ -2376,7 +2380,7 @@ public:
 			if (profile) {
 				const size_t size = reader.remaining();
 				if (size > MAX_UNCOMPRESSED_PAYLOAD_BYTES || decompressed_payload.resize(size) != OK) {
-					return reader.fail(ERR_OUT_OF_MEMORY, "Protected bytecode exceeds decode budget.");
+					return reader.fail(ERR_OUT_OF_MEMORY, "Insufficient memory for compiled script.");
 				}
 				Error err = reader.read_raw(decompressed_payload.ptrw(), size);
 				if (err != OK) {

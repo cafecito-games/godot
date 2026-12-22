@@ -560,8 +560,10 @@ void Main::print_help(const char *p_binary) {
 	print_help_title("General options");
 	print_help_option("-h, --help", "Display this help message.\n");
 	print_help_option("--version", "Display the version string.\n");
+#ifdef DEBUG_ENABLED
 	print_help_option("--bytecode-profile", "Display the compiled script profile identifier and exit.\n");
 	print_help_option("--key-fingerprint", "Display the PCK encryption key fingerprint (SHA-256) and exit.\n");
+#endif
 	print_help_option("-v, --verbose", "Use verbose stdout mode.\n");
 	print_help_option("--quiet", "Quiet mode, silences stdout messages. Errors are still displayed.\n");
 	print_help_option("--no-header", "Do not print engine version and rendering driver/method header on startup.\n");

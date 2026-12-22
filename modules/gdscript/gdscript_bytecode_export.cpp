@@ -1136,7 +1136,7 @@ public:
 		Vector<uint8_t> payload_bytes = payload.get_bytes();
 		if (profile) {
 			if (payload_bytes.is_empty() || uint64_t(payload_bytes.size()) > MAX_UNCOMPRESSED_PAYLOAD_BYTES) {
-				return fail(ERR_INVALID_DATA, "Protected payload exceeds decode budget.");
+				return fail(ERR_INVALID_DATA, "Invalid compiled script size.");
 			}
 			profile->encode_payload(payload_bytes.ptrw(), payload_bytes.size());
 		}

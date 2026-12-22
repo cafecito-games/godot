@@ -8,6 +8,8 @@ A profiled editor requires compiled GDScript export. Release presets must encryp
 
 ## Content packs
 
+The editor, debug templates, LibGodot SDK and test builds include the protected pack writer. Release game templates omit the writer and its script binding. They can still mount protected packs and create ordinary packs with `PCKPacker.pck_start`. Build new release kits to pick up this change. Release errors keep their return values while omitting crypto conditions and explanations. Use a debug template for detailed diagnostics.
+
 `PCKPacker.pck_start_protected(path, alignment)` requires a private provider and nonzero embedded key. It encrypts the directory and all file entries, including buffer entries. It uses the existing PCK v4 encrypted representation. The IV is derived from the path or directory context and complete buffered plaintext using HMAC-SHA256. Identical inputs, ordering and alignment reproduce the same bytes. This reveals repeated content. The format retains Godot's plaintext checksums and gives no guarantee of publisher authenticity. Validate trusted distribution metadata before mounting.
 
 Keep script profiles independent from content. Native resources, shaders, protobuf data, paths, animation names and contracts shared with content must remain stable. A different script profile can reuse a content pack if the content key, pack magic, engine and data schema remain compatible. This guarantee excludes executable scripts.

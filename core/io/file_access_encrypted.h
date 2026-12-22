@@ -64,8 +64,10 @@ private:
 
 public:
 	Error open_and_parse(Ref<FileAccess> p_base, const Vector<uint8_t> &p_key, Mode p_mode, bool p_with_magic = true, const Vector<uint8_t> &p_iv = Vector<uint8_t>());
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 	// Set the IV from the complete buffered plaintext before committing a reproducible pack entry.
 	Error set_pack_iv(const String &p_context);
+#endif
 	Error open_and_parse_password(Ref<FileAccess> p_base, const String &p_key, Mode p_mode);
 
 	Vector<uint8_t> get_iv() const { return iv; }
