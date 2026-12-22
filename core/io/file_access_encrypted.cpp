@@ -32,6 +32,7 @@
 
 #include "core/crypto/cafecito_security_godot.h"
 #include "core/crypto/crypto.h"
+#include "core/crypto/crypto_error_macros.h"
 #include "core/variant/variant.h"
 
 CryptoCore::RandomGenerator *FileAccessEncrypted::_fae_static_rng = nullptr;
@@ -44,8 +45,8 @@ void FileAccessEncrypted::deinitialize() {
 }
 
 Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<uint8_t> &p_key, Mode p_mode, bool p_with_magic, const Vector<uint8_t> &p_iv) {
-	ERR_FAIL_COND_V_MSG(file.is_valid(), ERR_ALREADY_IN_USE, vformat("Can't open file while another file from path '%s' is open.", file->get_path_absolute()));
-	ERR_FAIL_COND_V(p_key.size() != 32, ERR_INVALID_PARAMETER);
+	CRYPTO_FAIL_COND_V_MSG(file.is_valid(), ERR_ALREADY_IN_USE, vformat("Can't open file while another file from path '%s' is open.", file->get_path_absolute()));
+	CRYPTO_FAIL_COND_V(p_key.size() != 32, ERR_INVALID_PARAMETER);
 
 	pos = 0;
 	eofed = false;
@@ -63,13 +64,13 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 				if (_fae_static_rng->init() != OK) {
 					memdelete(_fae_static_rng);
 					_fae_static_rng = nullptr;
-					ERR_FAIL_V_MSG(FAILED, "Failed to initialize random number generator.");
+					CRYPTO_FAIL_V_MSG(FAILED, "Failed to initialize random number generator.");
 				}
 			}
 			Error err = _fae_static_rng->get_random_bytes(iv.ptrw(), 16);
-			ERR_FAIL_COND_V(err != OK, err);
+			CRYPTO_FAIL_COND_V(err != OK, err);
 		} else {
-			ERR_FAIL_COND_V(p_iv.size() != 16, ERR_INVALID_PARAMETER);
+			CRYPTO_FAIL_COND_V(p_iv.size() != 16, ERR_INVALID_PARAMETER);
 			iv = p_iv;
 		}
 
@@ -79,7 +80,7 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 
 		if (use_magic) {
 			uint32_t magic = p_base->get_32();
-			ERR_FAIL_COND_V(magic != ENCRYPTED_HEADER_MAGIC, ERR_FILE_UNRECOGNIZED);
+			CRYPTO_FAIL_COND_V(magic != ENCRYPTED_HEADER_MAGIC, ERR_FILE_UNRECOGNIZED);
 		}
 
 		unsigned char md5d[16];
@@ -90,7 +91,7 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 		p_base->get_buffer(iv.ptrw(), 16);
 
 		base = p_base->get_position();
-		ERR_FAIL_COND_V(p_base->get_length() < base + length, ERR_FILE_CORRUPT);
+		CRYPTO_FAIL_COND_V(p_base->get_length() < base + length, ERR_FILE_CORRUPT);
 		uint64_t ds = length;
 		if (ds % 16) {
 			ds += 16 - (ds % 16);
@@ -98,7 +99,7 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 		data.resize(ds);
 
 		uint64_t blen = p_base->get_buffer(data.ptrw(), ds);
-		ERR_FAIL_COND_V(blen != ds, ERR_FILE_CORRUPT);
+		CRYPTO_FAIL_COND_V(blen != ds, ERR_FILE_CORRUPT);
 
 		{
 			CryptoCore::AESContext ctx;
@@ -112,9 +113,9 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 		data.resize(length);
 
 		unsigned char hash[16];
-		ERR_FAIL_COND_V(CryptoCore::md5(data.ptr(), data.size(), hash) != OK, ERR_BUG);
+		CRYPTO_FAIL_COND_V(CryptoCore::md5(data.ptr(), data.size(), hash) != OK, ERR_BUG);
 
-		ERR_FAIL_COND_V_MSG(String::md5(hash) != String::md5(md5d), ERR_FILE_CORRUPT, "The MD5 sum of the decrypted file does not match the expected value. It could be that the file is corrupt, or that the provided decryption key is invalid.");
+		CRYPTO_FAIL_COND_V_MSG(String::md5(hash) != String::md5(md5d), ERR_FILE_CORRUPT, "The MD5 sum of the decrypted file does not match the expected value. It could be that the file is corrupt, or that the provided decryption key is invalid.");
 
 		file = p_base;
 	}
@@ -124,7 +125,7 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 
 Error FileAccessEncrypted::open_and_parse_password(Ref<FileAccess> p_base, const String &p_key, Mode p_mode) {
 	String cs = p_key.md5_text();
-	ERR_FAIL_COND_V(cs.length() != 32, ERR_INVALID_PARAMETER);
+	CRYPTO_FAIL_COND_V(cs.length() != 32, ERR_INVALID_PARAMETER);
 	Vector<uint8_t> key_md5;
 	key_md5.resize(32);
 	for (int i = 0; i < 32; i++) {
@@ -138,27 +139,29 @@ Error FileAccessEncrypted::open_internal(const String &p_path, int p_mode_flags)
 	return OK;
 }
 
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 Error FileAccessEncrypted::set_pack_iv(const String &p_context) {
-	ERR_FAIL_COND_V(!writing || file.is_null(), ERR_UNCONFIGURED);
+	CRYPTO_FAIL_COND_V(!writing || file.is_null(), ERR_UNCONFIGURED);
 	Ref<HMACContext> mac = Ref<HMACContext>(HMACContext::create());
-	ERR_FAIL_COND_V(mac.is_null(), ERR_UNAVAILABLE);
+	CRYPTO_FAIL_COND_V(mac.is_null(), ERR_UNAVAILABLE);
 	Error err = mac->start(HashingContext::HASH_SHA256, key);
-	ERR_FAIL_COND_V(err != OK, err);
+	CRYPTO_FAIL_COND_V(err != OK, err);
 	err = mac->update(("cafecito-pck-iv-v1/" + p_context).to_utf8_buffer());
-	ERR_FAIL_COND_V(err != OK, err);
+	CRYPTO_FAIL_COND_V(err != OK, err);
 	PackedByteArray delimiter;
 	delimiter.push_back(0);
 	err = mac->update(delimiter);
-	ERR_FAIL_COND_V(err != OK, err);
+	CRYPTO_FAIL_COND_V(err != OK, err);
 	if (!data.is_empty()) {
 		err = mac->update(data);
-		ERR_FAIL_COND_V(err != OK, err);
+		CRYPTO_FAIL_COND_V(err != OK, err);
 	}
 	PackedByteArray digest = mac->finish();
-	ERR_FAIL_COND_V(digest.size() != 32, FAILED);
+	CRYPTO_FAIL_COND_V(digest.size() != 32, FAILED);
 	iv = digest.slice(0, 16);
 	return OK;
 }
+#endif
 
 void FileAccessEncrypted::_close() {
 	if (file.is_null()) {
@@ -173,7 +176,7 @@ void FileAccessEncrypted::_close() {
 		}
 
 		unsigned char hash[16];
-		ERR_FAIL_COND(CryptoCore::md5(data.ptr(), data.size(), hash) != OK); // Bug?
+		CRYPTO_FAIL_COND_MSG(CryptoCore::md5(data.ptr(), data.size(), hash) != OK, "Could not compute file checksum.");
 
 		compressed.resize(len);
 		memcpy(compressed.ptr(), data.ptr(), data.size());
@@ -247,13 +250,13 @@ bool FileAccessEncrypted::eof_reached() const {
 }
 
 uint64_t FileAccessEncrypted::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
-	ERR_FAIL_COND_V_MSG(writing, -1, "File has not been opened in read mode.");
+	CRYPTO_FAIL_COND_V_MSG(writing, -1, "File has not been opened in read mode.");
 
 	if (!p_length) {
 		return 0;
 	}
 
-	ERR_FAIL_NULL_V(p_dst, -1);
+	CRYPTO_FAIL_NULL_V(p_dst, -1);
 
 	uint64_t to_copy = MIN(p_length, get_length() - pos);
 
@@ -272,16 +275,16 @@ Error FileAccessEncrypted::get_error() const {
 }
 
 bool FileAccessEncrypted::store_buffer(const uint8_t *p_src, uint64_t p_length) {
-	ERR_FAIL_COND_V_MSG(!writing, false, "File has not been opened in write mode.");
+	CRYPTO_FAIL_COND_V_MSG(!writing, false, "File has not been opened in write mode.");
 
 	if (!p_length) {
 		return true;
 	}
 
-	ERR_FAIL_NULL_V(p_src, false);
+	CRYPTO_FAIL_NULL_V(p_src, false);
 
 	if (pos + p_length >= get_length()) {
-		ERR_FAIL_COND_V(data.resize(pos + p_length) != OK, false);
+		CRYPTO_FAIL_COND_V(data.resize(pos + p_length) != OK, false);
 	}
 
 	memcpy(data.ptrw() + pos, p_src, p_length);
@@ -291,7 +294,7 @@ bool FileAccessEncrypted::store_buffer(const uint8_t *p_src, uint64_t p_length) 
 }
 
 void FileAccessEncrypted::flush() {
-	ERR_FAIL_COND_MSG(!writing, "File has not been opened in write mode.");
+	CRYPTO_FAIL_COND_MSG(!writing, "File has not been opened in write mode.");
 
 	// encrypted files keep data in memory till close()
 }

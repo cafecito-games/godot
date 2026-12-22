@@ -30,17 +30,18 @@
 
 #include "aes_context.h"
 
+#include "core/crypto/crypto_error_macros.h"
 #include "core/object/class_db.h"
 
 Error AESContext::start(Mode p_mode, const PackedByteArray &p_key, const PackedByteArray &p_iv) {
-	ERR_FAIL_COND_V_MSG(mode != MODE_MAX, ERR_ALREADY_IN_USE, "AESContext already started. Call 'finish' before starting a new one.");
-	ERR_FAIL_COND_V_MSG(p_mode < 0 || p_mode >= MODE_MAX, ERR_INVALID_PARAMETER, "Invalid mode requested.");
+	CRYPTO_FAIL_COND_V_MSG(mode != MODE_MAX, ERR_ALREADY_IN_USE, "AESContext already started. Call 'finish' before starting a new one.");
+	CRYPTO_FAIL_COND_V_MSG(p_mode < 0 || p_mode >= MODE_MAX, ERR_INVALID_PARAMETER, "Invalid mode requested.");
 	// Key check.
 	int key_bits = p_key.size() << 3;
-	ERR_FAIL_COND_V_MSG(key_bits != 128 && key_bits != 256, ERR_INVALID_PARAMETER, "AES key must be either 16 or 32 bytes");
+	CRYPTO_FAIL_COND_V_MSG(key_bits != 128 && key_bits != 256, ERR_INVALID_PARAMETER, "AES key must be either 16 or 32 bytes");
 	// Initialization vector.
 	if (p_mode == MODE_CBC_ENCRYPT || p_mode == MODE_CBC_DECRYPT) {
-		ERR_FAIL_COND_V_MSG(p_iv.size() != 16, ERR_INVALID_PARAMETER, "The initialization vector (IV) must be exactly 16 bytes.");
+		CRYPTO_FAIL_COND_V_MSG(p_iv.size() != 16, ERR_INVALID_PARAMETER, "The initialization vector (IV) must be exactly 16 bytes.");
 		iv.resize(0);
 		iv.append_array(p_iv);
 	}
@@ -55,9 +56,9 @@ Error AESContext::start(Mode p_mode, const PackedByteArray &p_key, const PackedB
 }
 
 PackedByteArray AESContext::update(const PackedByteArray &p_src) {
-	ERR_FAIL_COND_V_MSG(mode < 0 || mode >= MODE_MAX, PackedByteArray(), "AESContext not started. Call 'start' before calling 'update'.");
+	CRYPTO_FAIL_COND_V_MSG(mode < 0 || mode >= MODE_MAX, PackedByteArray(), "AESContext not started. Call 'start' before calling 'update'.");
 	int len = p_src.size();
-	ERR_FAIL_COND_V_MSG(len % 16, PackedByteArray(), "The number of bytes to be encrypted must be multiple of 16. Add padding if needed");
+	CRYPTO_FAIL_COND_V_MSG(len % 16, PackedByteArray(), "The number of bytes to be encrypted must be multiple of 16. Add padding if needed");
 	PackedByteArray out;
 	out.resize(len);
 	const uint8_t *src_ptr = p_src.ptr();
@@ -66,31 +67,31 @@ PackedByteArray AESContext::update(const PackedByteArray &p_src) {
 		case MODE_ECB_ENCRYPT: {
 			for (int i = 0; i < len; i += 16) {
 				Error err = ctx.encrypt_ecb(src_ptr + i, out_ptr + i);
-				ERR_FAIL_COND_V(err != OK, PackedByteArray());
+				CRYPTO_FAIL_COND_V(err != OK, PackedByteArray());
 			}
 		} break;
 		case MODE_ECB_DECRYPT: {
 			for (int i = 0; i < len; i += 16) {
 				Error err = ctx.decrypt_ecb(src_ptr + i, out_ptr + i);
-				ERR_FAIL_COND_V(err != OK, PackedByteArray());
+				CRYPTO_FAIL_COND_V(err != OK, PackedByteArray());
 			}
 		} break;
 		case MODE_CBC_ENCRYPT: {
 			Error err = ctx.encrypt_cbc(len, iv.ptrw(), p_src.ptr(), out.ptrw());
-			ERR_FAIL_COND_V(err != OK, PackedByteArray());
+			CRYPTO_FAIL_COND_V(err != OK, PackedByteArray());
 		} break;
 		case MODE_CBC_DECRYPT: {
 			Error err = ctx.decrypt_cbc(len, iv.ptrw(), p_src.ptr(), out.ptrw());
-			ERR_FAIL_COND_V(err != OK, PackedByteArray());
+			CRYPTO_FAIL_COND_V(err != OK, PackedByteArray());
 		} break;
 		default:
-			ERR_FAIL_V_MSG(PackedByteArray(), "Bug!");
+			CRYPTO_FAIL_V_MSG(PackedByteArray(), "Bug!");
 	}
 	return out;
 }
 
 PackedByteArray AESContext::get_iv_state() {
-	ERR_FAIL_COND_V_MSG(mode != MODE_CBC_ENCRYPT && mode != MODE_CBC_DECRYPT, PackedByteArray(), "Calling 'get_iv_state' only makes sense when the context is started in CBC mode.");
+	CRYPTO_FAIL_COND_V_MSG(mode != MODE_CBC_ENCRYPT && mode != MODE_CBC_DECRYPT, PackedByteArray(), "Calling 'get_iv_state' only makes sense when the context is started in CBC mode.");
 	PackedByteArray out;
 	out.append_array(iv);
 	return out;

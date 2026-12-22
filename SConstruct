@@ -694,6 +694,11 @@ if env["production"]:
 if env["strict_checks"]:
     env.Append(CPPDEFINES=["STRICT_CHECKS"])
 
+# Content tools create reproducible packs with the embedded key. Release clients
+# can still read those packs and write ordinary PCKs.
+if env.debug_features or env["library_type"] != "executable" or env["tests"]:
+    env.Append(CPPDEFINES=["PROTECTED_PCK_WRITER_ENABLED"])
+
 # Run SCU file generation script if in a SCU build.
 if env["scu_build"]:
     env.Append(CPPDEFINES=["SCU_BUILD_ENABLED"])

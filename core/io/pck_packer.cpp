@@ -31,6 +31,7 @@
 #include "pck_packer.h"
 
 #include "core/crypto/crypto_core.h"
+#include "core/crypto/crypto_error_macros.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
@@ -49,7 +50,9 @@ static int _get_pad(int p_alignment, int p_n) {
 }
 
 void PCKPacker::_bind_methods() {
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 	ClassDB::bind_method(D_METHOD("pck_start_protected", "pck_path", "alignment"), &PCKPacker::pck_start_protected, DEFVAL(32));
+#endif
 	ClassDB::bind_method(D_METHOD("pck_start", "pck_path", "alignment", "key", "encrypt_directory"), &PCKPacker::pck_start, DEFVAL(32), DEFVAL("0000000000000000000000000000000000000000000000000000000000000000"), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("add_file", "target_path", "source_path", "encrypt"), &PCKPacker::add_file, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("add_file_from_buffer", "target_path", "data", "encrypt"), &PCKPacker::add_file_from_buffer, DEFVAL(false));
@@ -58,7 +61,7 @@ void PCKPacker::_bind_methods() {
 }
 
 Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const String &p_key, bool p_encrypt_directory) {
-	ERR_FAIL_COND_V_MSG((p_key.is_empty() || !p_key.is_valid_hex_number(false) || p_key.length() != 64), ERR_CANT_CREATE, "Invalid Encryption Key (must be 64 characters long).");
+	CRYPTO_FAIL_COND_V_MSG((p_key.is_empty() || !p_key.is_valid_hex_number(false) || p_key.length() != 64), ERR_CANT_CREATE, "Invalid Encryption Key (must be 64 characters long).");
 	ERR_FAIL_COND_V_MSG(p_alignment <= 0, ERR_CANT_CREATE, "Invalid alignment, must be greater then 0.");
 
 	String _key = p_key.to_lower();
@@ -89,15 +92,17 @@ Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const Stri
 	return _start(p_pck_path, p_alignment, false, p_encrypt_directory);
 }
 
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 Error PCKPacker::pck_start_protected(const String &p_path, int p_alignment) {
 	ERR_FAIL_COND_V(file.is_valid(), ERR_ALREADY_IN_USE);
 	ERR_FAIL_COND_V(p_alignment <= 0, ERR_INVALID_PARAMETER);
 	const uint8_t empty_key[32] = {};
-	ERR_FAIL_COND_V_MSG(!CafecitoSecurity::force_encrypt_pck_directory() || memcmp(script_encryption_key, empty_key, 32) == 0, ERR_UNCONFIGURED, "Protected packs require a configured private provider.");
+	CRYPTO_FAIL_COND_V_MSG(!CafecitoSecurity::force_encrypt_pck_directory() || memcmp(script_encryption_key, empty_key, 32) == 0, ERR_UNCONFIGURED, "Protected packs require a configured private provider.");
 	key.resize(32);
 	memcpy(key.ptrw(), script_encryption_key, 32);
 	return _start(p_path, p_alignment, true, true);
 }
+#endif
 
 Error PCKPacker::_start(const String &p_pck_path, int p_alignment, bool p_protected, bool p_encrypt_directory) {
 	protected_pack = p_protected;
@@ -214,10 +219,12 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 	}
 
 	ERR_FAIL_COND_V(!ftmp->store_buffer(p_data), ERR_FILE_CANT_WRITE);
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 	if (protected_pack) {
 		Error err = fae->set_pack_iv("file/" + pf.path);
 		ERR_FAIL_COND_V(err != OK, err);
 	}
+#endif
 
 	if (fae.is_valid()) {
 		ftmp.unref();
@@ -294,10 +301,12 @@ Error PCKPacker::flush(bool p_verbose) {
 	}
 
 	if (fae.is_valid()) {
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 		if (protected_pack) {
 			Error err = fae->set_pack_iv("directory");
 			ERR_FAIL_COND_V(err != OK, err);
 		}
+#endif
 		fhead.unref();
 		fae.unref();
 	}

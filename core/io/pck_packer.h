@@ -66,7 +66,9 @@ class PCKPacker : public RefCounted {
 	Error _add_file(const String &p_target_path, const String &p_source_path, const Vector<uint8_t> &p_data, bool p_encrypt = false);
 
 public:
+#ifdef PROTECTED_PCK_WRITER_ENABLED
 	Error pck_start_protected(const String &p_path, int p_alignment = 32);
+#endif
 	Error pck_start(const String &p_pck_path, int p_alignment = 32, const String &p_key = "0000000000000000000000000000000000000000000000000000000000000000", bool p_encrypt_directory = false);
 	Error add_file(const String &p_target_path, const String &p_source_path, bool p_encrypt = false);
 	Error add_file_from_buffer(const String &p_target_path, const Vector<uint8_t> &p_data, bool p_encrypt = false);
