@@ -58,6 +58,17 @@ class ReleaseWorkflowDebugSymbolsTest(unittest.TestCase):
         self.assertIn("cafecito-build package-relink-kit", body)
         self.assertNotIn("mingw32-strip", body)
 
+    def test_macos_release_keeps_dwarf_in_kit_and_strips_runtime(self) -> None:
+        body = self.jobs["build-macos-arm64"]
+        self.assertIn('if [[ "${{ matrix.target }}" == template_release ]]; then', body)
+        self.assertIn("symbol_flags+=(--debug-symbols", body)
+        self.assertIn("linkflags=-Wl,-dead_strip", body)
+        self.assertIn('"${symbol_flags[@]}"', _build_invocations(body)[0])
+        self.assertIn("if: matrix.target == 'template_release'", body)
+        steps = ["package-relink-kit", "xcrun strip -S -x", "codesign --verify", "Upload macOS binary"]
+        positions = [body.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
     def test_symbolicated_jobs_exist(self) -> None:
         for job_name in SYMBOLICATED_JOBS:
             self.assertIn(job_name, self.jobs, f"{job_name} is no longer a release job")

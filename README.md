@@ -116,6 +116,9 @@ upstream.
 - **Multi-platform CI on free runners** — Android, iOS, Linux, macOS, Windows,
   and Web builds plus a release workflow that publishes templates and Relink
   Kits.
+- **macOS arm64 symbols** — The release template kit retains DWARF so each
+  relinker can generate a matching dSYM before discarding the kit objects.
+  The public template ZIP contains the stripped, ad hoc signed executable.
 - **Windows x86_64 symbols** — MinGW release jobs build both templates with
   `--debug-symbols --extra-flag debug_paths_relative=yes`. Run
   `uv run --project cafecito cafecito-build package-windows-template --target template_release --output-dir release-out`
