@@ -3629,33 +3629,9 @@ Error EditorExportPlatformAndroid::_generate_sparse_pck_metadata(const Ref<Edito
 
 	Vector<uint8_t> key;
 	if (p_preset->get_enc_pck() && p_preset->get_enc_directory()) {
-		String script_key = _get_script_encryption_key(p_preset);
-		key.resize(32);
-		if (script_key.length() == 64) {
-			for (int i = 0; i < 32; i++) {
-				int v = 0;
-				if (i * 2 < script_key.length()) {
-					char32_t ct = script_key[i * 2];
-					if (is_digit(ct)) {
-						ct = ct - '0';
-					} else if (ct >= 'a' && ct <= 'f') {
-						ct = 10 + ct - 'a';
-					}
-					v |= ct << 4;
-				}
-
-				if (i * 2 + 1 < script_key.length()) {
-					char32_t ct = script_key[i * 2 + 1];
-					if (is_digit(ct)) {
-						ct = ct - '0';
-					} else if (ct >= 'a' && ct <= 'f') {
-						ct = 10 + ct - 'a';
-					}
-					v |= ct;
-				}
-				key.write[i] = v;
-			}
-		}
+		// Use the same key as the assets, including the embedded default in protected editors.
+		key = _get_script_encryption_key_bytes(p_preset);
+		ERR_FAIL_COND_V_MSG(key.size() != 32, ERR_UNCONFIGURED, "A valid encryption key is required for the Android pack directory.");
 	}
 
 	if (!EditorExportPlatform::_encrypt_and_store_directory(ftmp, p_pack_data, key, p_preset->get_seed(), 0)) {
@@ -3828,18 +3804,19 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 				}
 			}
 			err = export_project_files(p_preset, p_debug, rename_and_store_file_in_gradle_project, nullptr, &user_data, copy_gradle_so);
+			if (err == OK) {
+				Vector<uint8_t> enc_data;
+				err = _generate_sparse_pck_metadata(p_preset, user_data.pd, enc_data);
+				if (err != OK) {
+					add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Could not generate sparse pck metadata!"));
+					return err;
+				}
 
-			Vector<uint8_t> enc_data;
-			err = _generate_sparse_pck_metadata(p_preset, user_data.pd, enc_data);
-			if (err != OK) {
-				add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Could not generate sparse pck metadata!"));
-				return err;
-			}
-
-			err = store_file_at_path(user_data.assets_directory + "/assets.sparsepck", enc_data);
-			if (err != OK) {
-				add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Could not write PCK directory!"));
-				return err;
+				err = store_file_at_path(user_data.assets_directory + "/assets.sparsepck", enc_data);
+				if (err != OK) {
+					add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Could not write PCK directory!"));
+					return err;
+				}
 			}
 		}
 		if (err != OK) {
@@ -4340,21 +4317,20 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 			}
 		}
 		err = export_project_files(p_preset, p_debug, save_apk_file, nullptr, &ed, save_apk_so);
-
-		Vector<uint8_t> enc_data;
-		err = _generate_sparse_pck_metadata(p_preset, ed.pd, enc_data);
-		if (err != OK) {
-			add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Could not generate sparse pck metadata!"));
-			return err;
+		if (err == OK) {
+			Vector<uint8_t> enc_data;
+			err = _generate_sparse_pck_metadata(p_preset, ed.pd, enc_data);
+			if (err == OK) {
+				err = store_in_apk(&ed, "assets/assets.sparsepck", enc_data, 0);
+			}
 		}
-
-		store_in_apk(&ed, "assets/assets.sparsepck", enc_data, 0);
 	}
 
 	if (err != OK) {
+		zipClose(unaligned_apk, nullptr);
 		unzClose(pkg);
-		add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), vformat(TTR("Could not export project files.")));
-		CLEANUP_AND_RETURN(ERR_SKIP);
+		add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), TTR("Could not export project files."));
+		CLEANUP_AND_RETURN(err);
 	}
 
 	zip_fileinfo zipfi = get_zip_fileinfo();

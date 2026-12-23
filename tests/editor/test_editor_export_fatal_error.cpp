@@ -35,11 +35,15 @@ TEST_FORCE_LINK(test_editor_export_fatal_error)
 #ifdef TOOLS_ENABLED
 
 #include "core/config/project_settings.h"
+#include "core/extension/cafecito_extensions.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/file_access_pack.h"
 #include "core/io/resource_importer.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
+#include "core/object/script_language.h"
+#include "core/os/os.h"
 #include "editor/export/editor_export.h"
 #include "editor/export/editor_export_platform.h"
 #include "editor/export/editor_export_plugin.h"
@@ -48,6 +52,8 @@ TEST_FORCE_LINK(test_editor_export_fatal_error)
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
 #include "tests/test_utils.h"
+
+#include "platform/android/export/export_plugin.h"
 
 namespace TestEditorExportFatalError {
 
@@ -320,6 +326,59 @@ static Error noop_save_callback(const Ref<EditorExportPreset> &p_preset, void *p
 		saved_paths->push_back(p_path);
 	}
 	return OK;
+}
+
+TEST_CASE("[Editor][Export] Android sparse pack directory uses the protected editor default") {
+	ExportTestEnvironment env("android_sparse");
+	class AndroidExport : public EditorExportPlatformAndroid {
+	public:
+		using EditorExportPlatformAndroid::_generate_sparse_pck_metadata;
+	};
+	Ref<AndroidExport> android;
+	android.instantiate();
+	Ref<EditorExportPreset> preset = env.platform->create_preset();
+	preset->set_enc_pck(true);
+	preset->set_enc_directory(true);
+
+	// Model a protected editor with a nonzero embedded key and no explicit override.
+	CafecitoExtensions::BytecodeProfile profile = {};
+	struct RestoreDefaults {
+		const CafecitoExtensions::BytecodeProfile *previous = CafecitoExtensions::bytecode_profile;
+		uint8_t first_byte = script_encryption_key[0];
+		bool had_override = OS::get_singleton()->has_environment(ENV_SCRIPT_ENCRYPTION_KEY);
+		String override_key = OS::get_singleton()->get_environment(ENV_SCRIPT_ENCRYPTION_KEY);
+		~RestoreDefaults() {
+			CafecitoExtensions::bytecode_profile = previous;
+			script_encryption_key[0] = first_byte;
+			if (had_override) {
+				OS::get_singleton()->set_environment(ENV_SCRIPT_ENCRYPTION_KEY, override_key);
+			}
+		}
+	} restore;
+	OS::get_singleton()->unset_environment(ENV_SCRIPT_ENCRYPTION_KEY);
+	script_encryption_key[0] = 42;
+	CafecitoExtensions::bytecode_profile = &profile;
+
+	EditorExportPlatform::PackData pack;
+	pack.use_sparse_pck = true;
+	pack.salt = "12345678901234567890123456789012";
+	EditorExportPlatform::SavedData entry;
+	entry.path_utf8 = String("android_sparse_test.bin").utf8();
+	entry.md5.resize_initialized(16);
+	pack.file_ofs.push_back(entry);
+
+	Vector<uint8_t> data;
+	REQUIRE(android->_generate_sparse_pck_metadata(preset, pack, data) == OK);
+	const String path = env.output_dir.path_join("assets.sparsepck");
+	Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+	REQUIRE(file.is_valid());
+	REQUIRE(file->store_buffer(data));
+	file.unref();
+
+	PackedData *packs = PackedData::get_singleton();
+	REQUIRE(packs->add_pack(path, false, 0) == OK);
+	CHECK(packs->has_path("res://android_sparse_test.bin"));
+	packs->remove_path("res://android_sparse_test.bin");
 }
 
 TEST_CASE("[Editor][Export] Fatal export error aborts export_project_files and cleans up pack/zip staging files") {
