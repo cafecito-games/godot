@@ -154,15 +154,29 @@ jobs:
       - name: Build macOS arm64 ${{ matrix.target }} and Relink Kit
         run: |
           mkdir -p release-out
+          # Preserve the object DWARF for dsymutil at the final relink.
+          symbol_flags=()
+          if [[ "${{ matrix.target }}" == template_release ]]; then
+            symbol_flags+=(--debug-symbols --extra-flag debug_paths_relative=yes --extra-flag "linkflags=-Wl,-dead_strip")
+          fi
           uv run --project cafecito --with "scons==${SCONS_VERSION}" cafecito-build build \
             --platform macos \
             --target "${{ matrix.target }}" \
             --arch arm64 \
+            "${symbol_flags[@]}" \
             --extra-flag "cache_path=${SCONS_CACHE_DIR}" \
             --extra-flag "cache_limit=${SCONS_CACHE_LIMIT_GIB}"
           uv run --project cafecito cafecito-build package-relink-kit \
             --manifest "bin/godot.macos.${{ matrix.target }}.arm64.relink.json" \
             --output-dir release-out
+
+      - name: Strip the packaged macOS release executable
+        if: matrix.target == 'template_release'
+        run: |
+          binary=bin/godot.macos.template_release.arm64
+          xcrun strip -S -x "$binary"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
 
       - name: Dump extension API from macOS editor
         if: matrix.target == 'editor'
