@@ -491,18 +491,6 @@ Error GDScriptParser::parse(const String &p_source_code, const String &p_script_
 		current = tokenizer->scan();
 	}
 
-#ifdef DEBUG_ENABLED
-	// Warn about parsing an empty script file:
-	if (current.type == GDScriptTokenizer::Token::TK_EOF) {
-		// Create a dummy Node for the warning, pointing to the very beginning of the file
-		Node *nd = alloc_node<PassNode>();
-		nd->start_line = 1;
-		nd->start_column = 1;
-		nd->end_line = 1;
-		push_warning(nd, GDScriptWarning::EMPTY_FILE);
-	}
-#endif // DEBUG_ENABLED
-
 	push_multiline(false); // Keep one for the whole parsing.
 	parse_program();
 	pop_multiline();
@@ -697,6 +685,18 @@ void GDScriptParser::end_statement(const String &p_context) {
 }
 
 void GDScriptParser::parse_program() {
+#ifdef DEBUG_ENABLED
+	// Warn about parsing an empty script file:
+	if (current.type == GDScriptTokenizer::Token::TK_EOF) {
+		// Create a dummy Node for the warning, pointing to the very beginning of the file
+		Node *nd = alloc_node<PassNode>();
+		nd->start_line = 1;
+		nd->start_column = 1;
+		nd->end_line = 1;
+		push_warning(nd, GDScriptWarning::EMPTY_FILE);
+	}
+#endif // DEBUG_ENABLED
+
 	head = alloc_node<ClassNode>();
 	head->start_line = 1;
 	head->end_line = 1;
