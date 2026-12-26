@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "abi": 2,
+  "version": 3,
+  "abi": 3,
   "format": 65538,
   "section": ".gdscript_aot",
   "address": [

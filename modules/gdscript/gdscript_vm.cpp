@@ -1424,36 +1424,43 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 	// Both execution paths store live slots in an ordinary GDScriptFunctionState.
 	// For native functions ip is the generated continuation ordinal.
-	auto suspend_call = [&](Signal &sig, int p_resume) -> bool {
+	// Pass the active frame by value so that dispatch can keep hot pointers in registers.
+	auto suspend_call = [&](GDScriptFunction *suspended_func, GDScriptInstance *suspended_instance, Variant *suspended_stack, uint32_t suspended_alloca_size, int suspended_line, int suspended_defarg, Signal &sig, int p_resume) -> bool {
 		Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
-		gdfs->function = func;
+		gdfs->function = suspended_func;
 
-		gdfs->state.stack.resize(alloca_size);
+		gdfs->state.stack.resize(suspended_alloca_size);
 
-		// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
-		for (int i = FIXED_ADDRESSES_MAX; i < func->_stack_size; i++) {
-			memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
+		// The caller reconstructs the three fixed slots on resume.
+		Variant *slots = reinterpret_cast<Variant *>(gdfs->state.stack.ptrw());
+		for (int i = FIXED_ADDRESSES_MAX; i < suspended_func->_stack_size; i++) {
+			if (suspended_func->native_entry) {
+				// The generated continuation has already returned its signal.
+				// Only the saved frame can access these slots from now on.
+				memnew_placement(slots + i, Variant(std::move(suspended_stack[i])));
+			} else {
+				VariantInternal::construct_copy_fast(slots + i, suspended_stack + i);
+			}
 		}
-		gdfs->state.stack_size = func->_stack_size;
+		gdfs->state.stack_size = suspended_func->_stack_size;
 		gdfs->state.ip = p_resume;
-		gdfs->state.line = line;
-		gdfs->state.script = func->_script;
+		gdfs->state.line = suspended_line;
+		gdfs->state.script = suspended_func->_script;
 		{
 			MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
-			func->_script->pending_func_states.add(&gdfs->scripts_list);
-			if (p_instance) {
-				gdfs->state.instance = p_instance;
-				p_instance->pending_func_states.add(&gdfs->instances_list);
+			suspended_func->_script->pending_func_states.add(&gdfs->scripts_list);
+			if (suspended_instance) {
+				gdfs->state.instance = suspended_instance;
+				suspended_instance->pending_func_states.add(&gdfs->instances_list);
 			} else {
 				gdfs->state.instance = nullptr;
 			}
 		}
 #ifdef DEBUG_ENABLED
-		gdfs->state.function_name = func->name;
-		gdfs->state.script_path = func->_script->get_script_path();
+		gdfs->state.function_name = suspended_func->name;
+		gdfs->state.script_path = suspended_func->_script->get_script_path();
 #endif
-		gdfs->state.defarg = defarg;
-		gdfs->function = func;
+		gdfs->state.defarg = suspended_defarg;
 
 		CallState *const current_state = (vm_state.inline_frame_top == cold_state.entry_inline_frame_top) ? p_state : nullptr;
 		if (current_state) {
@@ -1464,11 +1471,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 		}
 
 		Variant state_variant(gdfs);
+		Callable callback = suspended_func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), SNAME("_signal_callback")).bind(state_variant);
 		if (cold_state.active_ret_slot != nullptr) {
-			*cold_state.active_ret_slot = state_variant;
+			VariantInternal::assign_move_fast(cold_state.active_ret_slot, state_variant);
 		}
 
-		Callable callback = func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), SNAME("_signal_callback")).bind(state_variant);
 		Error err = sig.connect(callback, Object::CONNECT_ONE_SHOT);
 		if (err != OK) {
 #ifdef DEBUG_ENABLED
@@ -1491,8 +1498,10 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			retvalue = func->_get_default_variant_for_data_type(func->return_type);
 			ERR_PRINT("Native script call failed: " + String(func->name));
 		} else if (suspension.next) {
-			Signal signal = retvalue;
-			awaited = suspend_call(signal, suspension.next);
+			// suspend_call replaces the return slot with the function state.
+			Variant pending;
+			VariantInternal::assign_move_fast(&pending, retvalue);
+			awaited = suspend_call(func, p_instance, stack, alloca_size, line, defarg, *VariantInternal::get_signal(&pending), suspension.next);
 			if (!awaited) {
 				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
 				retvalue = func->_get_default_variant_for_data_type(func->return_type);
@@ -4262,7 +4271,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				}
 
 				if (is_signal) {
-					if (!suspend_call(sig, ip + 2)) {
+					if (!suspend_call(func, p_instance, stack, alloca_size, line, defarg, sig, ip + 2)) {
 						OPCODE_BREAK;
 					}
 					awaited = true;
@@ -5965,4 +5974,68 @@ native_done:
 	vm_state.call_depth--;
 
 	return retvalue;
+}
+
+Variant GDScriptFunction::_call_nested(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err) {
+#ifndef DEBUG_ENABLED
+	// A synchronous native-to-native call needs neither an interpreter
+	// dispatch frame nor a continuation. Keep the VM slab, lifetime and
+	// depth limits, and defer conversions to the ordinary call prologue.
+	if (native_entry && native_entry->synchronous && p_argcount == _argument_count && !is_vararg() && _frame_bytes && _frame_bytes <= VM_SINGLE_FRAME_ALLOCA_LIMIT && !GDScriptLanguage::get_singleton()->should_track_call_stack()) {
+		VMThreadState &state = _get_vm_thread_state();
+		if (likely(state.buffer && state.call_depth < MAX_CALL_DEPTH && state.alloca_bytes_in_use <= VM_TOTAL_ALLOCA_BUDGET - _frame_bytes)) {
+			for (int i = 0; i < p_argcount; ++i) {
+				const Variant &arg = *p_args[i];
+				if (_all_args_fast_check) {
+					const uint8_t expected = _fast_arg_types[i];
+					if (unlikely(expected != Variant::NIL && expected != uint8_t(arg.get_type()))) {
+						return call(p_instance, p_args, p_argcount, r_err);
+					}
+				} else if (!argument_types[i].is_type_exact_fast(arg)) {
+					return call(p_instance, p_args, p_argcount, r_err);
+				}
+			}
+			VMFrameMemoryGuard memory(state);
+			Variant *stack = reinterpret_cast<Variant *>(memory.allocate_slab(_frame_bytes));
+			if (likely(stack)) {
+				state.call_depth++;
+				for (int i = 0; i < p_argcount; ++i) {
+					VariantInternal::construct_copy_fast(&stack[FIXED_ADDRESSES_MAX + i], p_args[i]);
+				}
+				const int start = FIXED_ADDRESSES_MAX + p_argcount;
+				_vm_zero_variant_slots(stack + start, _stack_size - start);
+				const bool pin_self = p_instance && p_instance->owner->is_ref_counted();
+				if (pin_self) {
+					memnew_placement(&stack[ADDR_STACK_SELF], Variant(p_instance->owner));
+				} else {
+					memnew_placement(&stack[ADDR_STACK_SELF], Variant);
+					if (p_instance) {
+						VariantInternal::object_assign_without_ref_unsafe(&stack[ADDR_STACK_SELF], p_instance->owner);
+					}
+				}
+				memnew_placement(&stack[ADDR_STACK_CLASS], Variant);
+				VariantInternal::object_assign_without_ref_unsafe(&stack[ADDR_STACK_CLASS], p_instance ? p_instance->script.ptr() : _script);
+				memnew_placement(&stack[ADDR_STACK_NIL], Variant);
+
+				GDScriptAOT::Suspension suspension{ nullptr };
+				r_err.error = Callable::CallError::CALL_OK;
+				Variant result;
+				if (unlikely(!GDScriptAOT::invoke(*native_entry, this, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, 0, suspension, result, r_err) || suspension.next)) {
+					r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+					result = _get_default_variant_for_data_type(return_type);
+					ERR_PRINT("Native script call failed: " + String(name));
+				}
+				if (pin_self) {
+					stack[ADDR_STACK_SELF].~Variant();
+				}
+				for (int i = FIXED_ADDRESSES_MAX; i < _stack_size; ++i) {
+					stack[i].~Variant();
+				}
+				state.call_depth--;
+				return result;
+			}
+		}
+	}
+#endif
+	return call(p_instance, p_args, p_argcount, r_err);
 }

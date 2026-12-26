@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "source": "extends RefCounted\nstatic func twice(x: int) -> int:\n\treturn x + x\nstatic func run() -> int:\n\treturn twice(7)\n",
   "required": [
     "twice"

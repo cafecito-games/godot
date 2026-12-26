@@ -36,7 +36,7 @@
 // This is an in-process interface between matching engine and kit builds.
 // Slots are borrowed for the current call. The engine owns every Variant.
 namespace GDScriptNative {
-inline constexpr uint32_t ABI = 2;
+inline constexpr uint32_t ABI = 3;
 inline constexpr uint32_t FORMAT = 0x10002;
 using Slot = uint32_t;
 using Args = std::initializer_list<Slot>;
@@ -74,6 +74,16 @@ struct FloatView {
 	}
 };
 
+// A validated core method has a stable binding for the exported process.
+// All other methods continue through normal dynamic resolution.
+struct CoreMethod {
+	const void *binding = nullptr;
+	const void *receiver = nullptr;
+	uint8_t arguments[4]{};
+	uint8_t count = 0;
+	uint8_t result = 0;
+};
+
 class Frame {
 	void *state;
 	bool direct_property(Slot p_value, Slot p_base, uint32_t p_name, bool p_write, int64_t **r_integer = nullptr);
@@ -106,6 +116,8 @@ public:
 	bool size(Slot p_base, int64_t &r_value);
 	bool instantiate(Slot p_dst, Slot p_base, uint32_t p_method);
 	bool set_and_get(Slot p_dst, Slot p_base, uint32_t p_name, Slot p_src);
+	CoreMethod resolve_method(const char *p_class, uint32_t p_name) const;
+	bool bound(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, const CoreMethod &p_site);
 	bool dispatch(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args);
 	bool bind_integer(Slot p_base, uint32_t p_name, int64_t *&r_value);
 	bool map_get(Slot p_slot, int64_t p_key, int64_t &r_value);
@@ -121,6 +133,8 @@ public:
 	bool script_static(Slot p_value, Slot p_class, uint32_t p_index, bool p_set);
 	bool super_call(Slot p_dst, uint32_t p_method, Args p_args);
 	bool lambda(Slot p_dst, uint32_t p_index, Args p_captures, bool p_self);
+	bool take(Slot p_dst, Slot p_src, int32_t p_convert);
+	bool lookup(Slot p_dst, Slot p_base, Slot p_key);
 	bool assign(Slot p_dst, Slot p_src, int32_t p_convert = -1);
 	bool boolean(Slot p_dst, bool p_value);
 	bool truth(Slot p_src) const;
@@ -154,6 +168,7 @@ struct Binding {
 	uint32_t name_count = 0;
 	bool leaf = false;
 	bool template_safe = false;
+	bool synchronous = false;
 };
 struct Registry {
 	uint32_t abi;

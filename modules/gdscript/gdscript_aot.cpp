@@ -115,7 +115,7 @@ struct NativeCall {
 		return result;
 	}
 
-	bool convert(Variant &r_dst, const Variant &p_src, int32_t p_type) {
+	bool check_reference(const Variant &p_src, int32_t p_type) {
 		if (p_type >= 256) {
 			// Release ASSIGN_TYPED_NATIVE and ASSIGN_TYPED_SCRIPT copy the value.
 			// Typed container constraints still terminate the current function.
@@ -126,6 +126,15 @@ struct NativeCall {
 			const GDScriptDataType &target_type = types[p_type - 256];
 			if (target_type.kind == GDScriptDataType::BUILTIN && !target_type.is_type(p_src)) {
 				type_error = true;
+				return false;
+			}
+		}
+		return valid;
+	}
+
+	bool convert(Variant &r_dst, const Variant &p_src, int32_t p_type) {
+		if (p_type >= 256) {
+			if (!check_reference(p_src, p_type)) {
 				return false;
 			}
 			VariantInternal::assign_fast(&r_dst, &p_src);
@@ -150,6 +159,14 @@ class NativeSignature {
 	LocalVector<char32_t> chars;
 
 public:
+	explicit NativeSignature(uint32_t p_length) {
+		chars.reserve(p_length + 192);
+	}
+
+	void separator(char32_t p_separator) {
+		chars.push_back(p_separator);
+	}
+
 	void text(const String &p_text) {
 		const uint32_t offset = chars.size();
 		chars.resize(offset + p_text.length());
@@ -207,11 +224,12 @@ public:
 
 String GDScriptAOT::signature(const GDScriptFunction *p_function, const String &p_path) {
 	const MethodInfo &method = p_function->method_info;
-	NativeSignature sig;
+	NativeSignature sig(p_path.length());
 	sig.text(p_path);
-	sig.text("|");
+	sig.separator('|');
 	sig.text(p_function->get_script()->get_fully_qualified_name());
-	sig.text("::");
+	sig.separator(':');
+	sig.separator(':');
 	sig.text(method.name);
 	sig.number(method.flags, '|');
 	sig.number(method.arguments.size(), '|');
@@ -268,11 +286,22 @@ const GDScriptNative::Binding *GDScriptAOT::resolve(const String &p_build, const
 	}
 	uint32_t lo = 0;
 	uint32_t hi = registry->count;
-	const CharString id = p_id.utf8();
+	if (p_id.length() != 64) {
+		return nullptr;
+	}
+	char id[65];
+	for (int j = 0; j < 64; ++j) {
+		const char32_t c = p_id[j];
+		if (c > 127) {
+			return nullptr;
+		}
+		id[j] = char(c);
+	}
+	id[64] = 0;
 	while (lo < hi) {
 		uint32_t i = lo + (hi - lo) / 2;
 		const GDScriptNative::Binding &entry = registry->bindings[i];
-		int order = strcmp(id.get_data(), entry.id);
+		int order = memcmp(id, entry.id, 64);
 		if (order == 0) {
 			return p_signature == entry.signature ? &entry : nullptr;
 		}
@@ -526,6 +555,42 @@ bool Frame::finish_int(int64_t p_value) {
 	VariantInternal::initialize(&ctx.result, Variant::INT);
 	*VariantInternal::get_int(&ctx.result) = p_value;
 	return ctx.valid;
+}
+
+bool Frame::take(Slot p_dst, Slot p_src, int32_t p_convert) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	// Both operands are distinct owned slots in this stack. The compiler
+	// has proved that the source is cleared directly after assignment.
+	if (unlikely(!ctx.stack || p_dst < 3 || p_src < 3 || p_dst == p_src || p_dst >= ctx.binding.slots || p_src >= ctx.binding.slots)) {
+		return false;
+	}
+	Variant &src = ctx.stack[p_src];
+	if (p_convert > 0 && p_convert < 256 && p_convert != src.get_type()) {
+		if (!ctx.convert(ctx.stack[p_dst], src, p_convert)) {
+			return false;
+		}
+		VariantInternal::clear(&src);
+	} else {
+		if (!ctx.check_reference(src, p_convert)) {
+			return false;
+		}
+		VariantInternal::assign_move_fast(ctx.stack + p_dst, src);
+	}
+	return ctx.valid;
+}
+
+bool Frame::lookup(Slot p_dst, Slot p_base, Slot p_key) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const Variant &base = ctx.slot(p_base);
+	if (unlikely(base.get_type() != Variant::DICTIONARY)) {
+		ctx.valid = false;
+		return false;
+	}
+	const Variant *found = VariantInternal::get_dictionary(&base)->getptr(ctx.slot(p_key));
+	if (found) {
+		VariantInternal::assign_safe_fast(&ctx.target(p_dst), found);
+	}
+	return ctx.valid && found != nullptr;
 }
 
 bool Frame::assign(Slot p_dst, Slot p_src, int32_t p_convert) {
@@ -970,6 +1035,74 @@ bool Frame::set_and_get(Slot p_dst, Slot p_base, uint32_t p_name, Slot p_src) {
 	return set_named(p_base, p_name, p_src) && get_named(p_dst, p_base, p_name);
 }
 
+CoreMethod Frame::resolve_method(const char *p_class, uint32_t p_name) const {
+	const StringName &name = static_cast<NativeCall *>(state)->name(p_name);
+	const StringName owner(String::utf8(p_class));
+	if (ClassDB::get_api_type(owner) != ClassDB::API_CORE) {
+		return {};
+	}
+	MethodBind *method = ClassDB::get_method(owner, name);
+	if (!method || method->is_static() || method->is_vararg() || method->get_argument_count() > 4 || method->get_instance_class() != owner) {
+		return {};
+	}
+	CoreMethod site;
+	site.binding = method;
+	site.receiver = ClassDB::get_gdtype(owner);
+	site.count = method->get_argument_count();
+	if (method->has_return()) {
+		site.result = method->get_return_info().type;
+		if (site.result == Variant::NIL) {
+			return {};
+		}
+	}
+	for (int i = 0; i < site.count; ++i) {
+		const PropertyInfo info = method->get_argument_info(i);
+		if (info.type == Variant::NIL || info.type == Variant::ARRAY || info.type == Variant::DICTIONARY || info.type == Variant::OBJECT || info.hint == PROPERTY_HINT_RESOURCE_TYPE) {
+			return {};
+		}
+		site.arguments[i] = info.type;
+	}
+	return site;
+}
+
+bool Frame::bound(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, const CoreMethod &p_site) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &base = ctx.slot(p_base);
+	if (unlikely(!p_site.binding || p_site.count > 4 || p_site.count != p_args.size() || base.get_type() != Variant::OBJECT)) {
+		return dispatch(p_dst, p_base, p_method, p_args);
+	}
+	const MethodBind *method = static_cast<const MethodBind *>(p_site.binding);
+	Object *obj = base.is_ref_counted() ? *VariantInternal::get_object(&base) : base.get_validated_object();
+	if (unlikely(!obj || (&obj->get_gdtype() != p_site.receiver && !obj->is_class(method->get_instance_class())))) {
+		return dispatch(p_dst, p_base, p_method, p_args);
+	}
+	const Variant *values[4];
+	int count = 0;
+	for (Slot slot : p_args) {
+		const Variant &arg = ctx.slot(slot);
+		if (unlikely(arg.get_type() != p_site.arguments[count])) {
+			return dispatch(p_dst, p_base, p_method, p_args);
+		}
+		values[count++] = &arg;
+	}
+	if (unlikely(!ctx.valid)) {
+		return false;
+	}
+	if (p_site.result == Variant::NIL) {
+		method->validated_call(obj, values, nullptr);
+		return p_dst == NIL || assign(p_dst, NIL);
+	}
+	// The method can re-enter script code. Own the result separately
+	// so input slots, including a receiver reused as the target, stay live.
+	Variant result;
+	VariantInternal::initialize(&result, Variant::Type(p_site.result));
+	method->validated_call(obj, values, &result);
+	if (p_dst != NIL) {
+		VariantInternal::assign_move_fast(&ctx.target(p_dst), result);
+	}
+	return ctx.valid;
+}
+
 bool Frame::dispatch(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	Variant &base = ctx.slot(p_base);
@@ -1004,7 +1137,7 @@ bool Frame::dispatch(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args) {
 			}
 			Callable::CallError error;
 			if (fn) {
-				Variant result = fn->call(instance, const_cast<const Variant **>(args), count, error);
+				Variant result = fn->_call_nested(instance, const_cast<const Variant **>(args), count, error);
 				if (p_dst != NIL) {
 					VariantInternal::assign_move_fast(&ctx.target(p_dst), result);
 				}
@@ -1024,6 +1157,18 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	Variant &base = ctx.slot(p_base);
 	const StringName &method = ctx.name(p_method);
+	if (p_emit_signal && base.get_type() == Variant::OBJECT && p_args.size() >= 1 && p_args.size() <= 5 && ctx.valid) {
+		const Variant &name = ctx.slot(*p_args.begin());
+		Object *obj = base.is_ref_counted() ? *VariantInternal::get_object(&base) : base.get_validated_object();
+		if (obj && name.get_type() == Variant::STRING_NAME) {
+			const Variant *values[4];
+			for (size_t i = 1; i < p_args.size(); ++i) {
+				values[i - 1] = &ctx.slot(p_args.begin()[i]);
+			}
+			const Error error = obj->emit_signalp(*VariantInternal::get_string_name(&name), values, p_args.size() - 1);
+			return ctx.valid && (p_dst == NIL || assign_int(p_dst, error));
+		}
+	}
 	if (base.get_type() == Variant::DICTIONARY) {
 		const Dictionary *dict = VariantInternal::get_dictionary(&base);
 		if ((p_args.size() == 1 || p_args.size() == 2) && method == SNAME("get")) {
@@ -1179,7 +1324,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 					if (try_leaf(fn, instance, script, p_values, p_count)) {
 						return;
 					}
-					r_result = fn->call(instance, p_values, p_count, r_error);
+					r_result = fn->native_entry && fn->native_entry->synchronous ? fn->_call_nested(instance, p_values, p_count, r_error) : fn->call(instance, p_values, p_count, r_error);
 					if (!(p_base & CONSTANT) && r_result.get_type() == Variant::NIL && fn->return_type.has_container_element_types()) {
 						r_result = fn->_get_default_variant_for_data_type(fn->return_type);
 					}

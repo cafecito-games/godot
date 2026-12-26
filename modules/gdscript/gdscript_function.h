@@ -644,6 +644,7 @@ private:
 	struct VMThreadState;
 	struct VMFrameMemoryGuard;
 	static VMThreadState &_get_vm_thread_state();
+	Variant _call_nested(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err);
 	static Variant _call_vm(GDScriptFunction *p_func, GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state);
 
 public:

@@ -230,7 +230,7 @@ Error GDScriptAOTExport::begin(const String &p_preset, const HashSet<String> &p_
 		features.push_back(feature);
 	}
 	features.sort();
-	plan->context["version"] = 2;
+	plan->context["version"] = 3;
 	plan->context["abi"] = int(GDScriptNative::ABI);
 	plan->context["engine"] = String(GODOT_VERSION_HASH);
 	plan->context["bytecode"] = String::hex_encode_buffer(GDSCRIPT_BYTECODE_ABI_ID, 16);

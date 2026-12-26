@@ -298,6 +298,24 @@ public:
 		return OK;
 	}
 
+	Error read_native_identity(String &r_value) {
+		uint32_t length;
+		if (read_u32(length) != OK || length != 64 || remaining() < length || !budget.charge_elements(65, sizeof(char32_t))) {
+			return fail(ERR_INVALID_DATA, "Invalid native identity length.");
+		}
+		// The native format always carries a lowercase hexadecimal string.
+		const char *bytes = reinterpret_cast<const char *>(data + offset);
+		for (uint32_t i = 0; i < length; ++i) {
+			const char c = bytes[i];
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+				return fail(ERR_INVALID_DATA, "Invalid native identity character.");
+			}
+		}
+		r_value = String::latin1(Span(bytes, length));
+		offset += length;
+		return OK;
+	}
+
 	Error read_utf8_string(String &r_value, bool p_count_against_string_table) {
 		uint32_t byte_length = 0;
 		Error error = read_u32(byte_length);
@@ -1309,7 +1327,12 @@ class GDScriptBytecodeLoader::LoadContext {
 		}
 		p_fn->global_names.resize(binding.name_count);
 		for (uint32_t i = 0; i < binding.name_count; i++) {
-			p_fn->global_names.write[i] = StringName(String::utf8(binding.names[i]));
+			const char *name = binding.names[i];
+			const char *cursor = name;
+			while (*cursor && uint8_t(*cursor) < 128) {
+				++cursor;
+			}
+			p_fn->global_names.write[i] = *cursor ? StringName(String::utf8(name)) : StringName(name);
 		}
 		p_fn->_global_names_count = p_fn->global_names.size();
 		p_fn->_global_names_ptr = p_fn->global_names.ptr();
@@ -1447,7 +1470,7 @@ class GDScriptBytecodeLoader::LoadContext {
 		Dictionary record;
 		String member;
 		if (inspection || native) {
-			const String owner = p_owning_script->fully_qualified_name.trim_prefix(local_classes[0]->fully_qualified_name).trim_prefix("::").replace("::", ".");
+			const String owner = p_owning_script == local_classes[0].ptr() ? String() : p_owning_script->fully_qualified_name.trim_prefix(local_classes[0]->fully_qualified_name).trim_prefix("::").replace("::", ".");
 			member = (owner.is_empty() ? String() : owner + ".") + (p_lambda_depth ? p_enclosing_function_name + "@lambda" + p_lambda_ordinal_path.replace(".", "@lambda") : String(function->name));
 		}
 		if (inspection) {
@@ -1466,8 +1489,7 @@ class GDScriptBytecodeLoader::LoadContext {
 			const bool static_init = function->name == SNAME("@static_initializer") && function->method_info.name == StringName();
 			if ((!static_init && function->name != function->method_info.name) || function->method_info.default_arguments.size() > argument_count ||
 					instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count + (vararg_index != -1 ? 1 : 0) ||
-					reader.read_utf8_string(build, false) != OK || reader.read_utf8_string(id, false) != OK || reader.read_utf8_string(signature, false) != OK ||
-					build.length() != 64 || id.length() != 64 || !build.is_valid_hex_number(false) || !id.is_valid_hex_number(false) ||
+					reader.read_native_identity(build) != OK || reader.read_native_identity(id) != OK || reader.read_native_identity(signature) != OK ||
 					native_ids.has(id) || signature != GDScriptAOT::signature(function, local_classes[0]->get_path() + "::" + member) || function->_static != (static_init || bool(function->method_info.flags & METHOD_FLAG_STATIC))) {
 				return reader.fail(ERR_INVALID_DATA, vformat("Malformed or mismatched native function record. %s::%s", local_classes[0]->get_path(), member));
 			}

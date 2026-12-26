@@ -245,7 +245,7 @@ def write_relink_manifest(target, source, env) -> None:
         version = repo_root / "core/version_hash.gen.cpp"
         match = re.search(r'GODOT_VERSION_HASH = "([0-9a-f]{40})"', version.read_text()) if version.is_file() else None
         revision = match[1] if match else ""
-        manifest["gdscript_aot"] = {"abi": 2, "schema": 2, "engine": revision}
+        manifest["gdscript_aot"] = {"abi": 3, "schema": 3, "engine": revision}
         manifest["headers"].extend([
             "modules/gdscript/aot/gdscript_native.h",
             "modules/gdscript/aot/schema.json",
