@@ -101,11 +101,14 @@ public:
 	}
 
 	GDScriptFunction *write_end() override {
+		// Bytecode peephole optimization can renumber or drop temporaries.
+		const int captured_temporaries = temporary_count();
 		GDScriptFunction *function = GDScriptByteCodeGenerator::write_end();
 		Dictionary data;
 		data["ops"] = operations;
 		data["span"] = make_operands(first, last);
 		data["temp_base"] = function->get_max_stack_size() - temporary_count();
+		data["slots"] = function->get_max_stack_size() - temporary_count() + captured_temporaries;
 		plan->captures.insert(function, data);
 		return function;
 	}
@@ -122,7 +125,6 @@ Error collect_inventory(const Ref<GDScript> &p_script, const String &p_prefix) {
 		data["args"] = fn->get_argument_count();
 		data["defaults"] = method.default_arguments.size();
 		data["return"] = int(method.return_val.type);
-		data["slots"] = fn->get_max_stack_size();
 		data["signature"] = GDScriptAOT::signature(fn);
 		if (fn->is_vararg()) {
 			data["unsupported"] = "varargs";

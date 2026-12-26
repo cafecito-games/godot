@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from collections.abc import Iterable
 from pathlib import Path
@@ -240,9 +241,10 @@ def write_relink_manifest(target, source, env) -> None:
         and manifest["arch"] == "x86_64"
         and manifest["target"] in ("editor", "template_release")
     ):
-        import subprocess
-
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
+        # Match the compiled revision even in source distributions without Git.
+        version = repo_root / "core/version_hash.gen.cpp"
+        match = re.search(r'GODOT_VERSION_HASH = "([0-9a-f]{40})"', version.read_text()) if version.is_file() else None
+        revision = match[1] if match else ""
         manifest["gdscript_aot"] = {"abi": 1, "schema": 1, "engine": revision}
         manifest["headers"].extend([
             "modules/gdscript/aot/gdscript_native.h",
