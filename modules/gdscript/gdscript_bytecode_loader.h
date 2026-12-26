@@ -88,6 +88,9 @@ public:
 			HeaderInfo *r_header = nullptr,
 			String *r_error_message = nullptr);
 
+#ifdef TOOLS_ENABLED
+	static Error inspect(const Vector<uint8_t> &p_buffer, const String &p_path, Array &r_records, String *r_error);
+#endif
 	static Error load_full(
 			const Vector<uint8_t> &p_buffer,
 			const Ref<GDScript> &p_target_script,

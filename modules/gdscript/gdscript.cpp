@@ -30,6 +30,7 @@
 
 #include "gdscript.h"
 
+#include "gdscript_aot.h"
 #include "gdscript_bytecode_format.h"
 #include "gdscript_bytecode_loader.h"
 #include "gdscript_cache.h"
@@ -236,7 +237,18 @@ void GDScript::_prepare_instantiation_cache() {
 	bool can_template = true;
 	for (uint32_t class_index = 0; class_index < hierarchy.size() && can_template; class_index++) {
 		GDScript *current_script = hierarchy[class_index];
-		if (!current_script->valid || current_script->implicit_initializer == nullptr || current_script->implicit_initializer->_code_ptr == nullptr) {
+		GDScriptFunction *initializer = current_script->implicit_initializer;
+		if (current_script->valid && initializer && initializer->native_entry && initializer->native_entry->template_safe) {
+			// Only generated value-type member defaults are eligible. Never cache an
+			// object, mutable collection, user call, or other observable effect.
+			Variant stack[GDScriptFunction::FIXED_ADDRESSES_MAX];
+			Callable::CallError error;
+			Variant result;
+			GDScriptAOT::Suspension suspension{ nullptr };
+			can_template = initializer->_stack_size == GDScriptFunction::FIXED_ADDRESSES_MAX && GDScriptAOT::invoke(*initializer->native_entry, initializer, stack, template_write, member_count, 0, suspension, result, error);
+			continue;
+		}
+		if (!current_script->valid || initializer == nullptr || initializer->_code_ptr == nullptr) {
 			can_template = false;
 			break;
 		}
@@ -2763,14 +2775,13 @@ void GDScriptLanguage::finish() {
 
 	// Clear dependencies between scripts, to ensure cyclic references are broken
 	// (to avoid leaks at exit).
-	SelfList<GDScript> *s = script_list.first();
-	while (s) {
-		// This ensures the current script is not released before we can check
-		// what's the next one in the list (we can't get the next upfront because we
-		// don't know if the reference breaking will cause it -or any other after
-		// it, for that matter- to be released so the next one is not the same as
-		// before).
-		Ref<GDScript> scr = s->self();
+	// Releasing one script may release its successor through a constant or
+	// a typed dependency. Keep the entire traversal alive until cycles are broken.
+	Vector<Ref<GDScript>> remaining;
+	for (SelfList<GDScript> *s = script_list.first(); s; s = s->next()) {
+		remaining.push_back(Ref<GDScript>(s->self()));
+	}
+	for (const Ref<GDScript> &scr : remaining) {
 		if (scr.is_valid()) {
 			for (KeyValue<StringName, GDScriptFunction *> &E : scr->member_functions) {
 				GDScriptFunction *func = E.value;
@@ -2787,8 +2798,8 @@ void GDScriptLanguage::finish() {
 			// check
 			scr->clear();
 		}
-		s = s->next();
 	}
+	remaining.clear();
 	script_list.clear();
 	function_list.clear();
 

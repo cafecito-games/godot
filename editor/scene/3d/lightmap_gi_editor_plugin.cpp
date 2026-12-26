@@ -211,7 +211,7 @@ LightmapGIEditorPlugin::LightmapGIEditorPlugin() {
 #endif // MODULE_LIGHTMAPPER_RD_ENABLED
 
 	bake->hide();
-	bake->connect(SceneStringName(pressed), Callable(this, "_bake"));
+	bake->connect(SceneStringName(pressed), callable_mp(this, &LightmapGIEditorPlugin::_bake));
 	add_control_to_container(CONTAINER_SPATIAL_EDITOR_MENU, bake);
 	lightmap = nullptr;
 

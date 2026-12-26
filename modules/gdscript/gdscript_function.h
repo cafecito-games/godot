@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "aot/gdscript_native.h"
 #include "gdscript_bytecode_format.h"
 #include "gdscript_utility_functions.h"
 
@@ -264,6 +265,8 @@ private:
 	friend class GDScriptLanguage;
 	friend class GDScriptBytecodeExporter;
 	friend class GDScriptBytecodeLoader;
+	friend class GDScriptAOT;
+	friend class GDScriptNative::Frame;
 	friend class GDScriptBytecodeVerifier;
 #ifdef TESTS_ENABLED
 	friend class GDScriptBytecodeAbiTestAccessor;
@@ -342,6 +345,7 @@ private:
 	int _methods_count = 0;
 	int _lambdas_count = 0;
 
+	const GDScriptNative::Binding *native_entry = nullptr;
 	int *_code_ptr = nullptr;
 	const int *_default_arg_ptr = nullptr;
 	mutable Variant *_constants_ptr = nullptr;
@@ -608,8 +612,12 @@ private:
 	} profile;
 #endif
 
+	// Keep bind-time native type metadata out of the bytecode dispatch fields.
+	Vector<GDScriptDataType> native_types;
+
 	String _get_call_error(const String &p_where, const Variant **p_argptrs, int p_argcount, const Variant &p_ret, const Callable::CallError &p_err) const;
 	String _get_callable_call_error(const String &p_where, const Callable &p_callable, const Variant **p_argptrs, int p_argcount, const Variant &p_ret, const Callable::CallError &p_err) const;
+	void _report_runtime_error(const String &p_message) const;
 	Variant _get_default_variant_for_data_type(const GDScriptDataType &p_data_type);
 
 public:
@@ -636,6 +644,7 @@ private:
 	struct VMThreadState;
 	struct VMFrameMemoryGuard;
 	static VMThreadState &_get_vm_thread_state();
+	Variant _call_nested(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err);
 	static Variant _call_vm(GDScriptFunction *p_func, GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state);
 
 public:
@@ -662,6 +671,8 @@ public:
 	static void debug_set_vm_alloca_bytes_in_use_for_test(uint32_t p_bytes);
 #endif
 
+	const Vector<GDScriptFunction *> &get_lambdas() const { return lambdas; }
+	int get_constant_count() const { return constants.size(); }
 	Variant get_constant(int p_idx) const;
 	StringName get_global_name(int p_idx) const;
 

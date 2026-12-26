@@ -29,12 +29,14 @@
 /**************************************************************************/
 
 #include "gdscript.h"
+#include "gdscript_aot.h"
 #include "gdscript_function.h"
 #include "gdscript_lambda_callable.h"
 
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+#include "core/variant/callable_bind.h"
 #include "scene/scene_string_names.h"
 
 #include <atomic>
@@ -42,6 +44,26 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+
+// Keep the ordinary bound state (including its strong reference, comparator
+// and connection introspection). Avoid the object and ClassDB lookups on the
+// one-shot callback when there is no argument packing to perform.
+class GDScriptNativeResume final : public CallableCustomBind {
+	GDScriptFunctionState *state;
+
+public:
+	GDScriptNativeResume(GDScriptFunctionState *p_state, const Variant &p_owner) :
+			CallableCustomBind(Callable(p_state, SNAME("_signal_callback")), { p_owner }), state(p_state) {}
+
+	void call(const Variant **p_arguments, int p_argcount, Variant &r_return, Callable::CallError &r_error) const override {
+		if (p_argcount > 1) {
+			CallableCustomBind::call(p_arguments, p_argcount, r_return, r_error);
+			return;
+		}
+		r_error.error = Callable::CallError::CALL_OK;
+		r_return = p_argcount ? state->resume(*p_arguments[0]) : state->resume();
+	}
+};
 
 struct GDScriptFunction::VMInlineFrame {
 	GDScriptFunction *function = nullptr;
@@ -94,6 +116,12 @@ struct GDScriptFunction::VMThreadState {
 	uint32_t alloca_peak_bytes = 0;
 	uint32_t heap_spill_count = 0;
 #endif
+
+	// Standard callables often repeat with different receiver instances. Cache
+	// only the script method and revalidate the receiver and epoch on each call.
+	const void *callable_script = nullptr;
+	GDScriptFunction *callable_method = nullptr;
+	uint64_t callable_epoch = 0;
 
 	_FORCE_INLINE_ uint8_t *ensure_buffer() {
 		if (unlikely(buffer == nullptr)) {
@@ -196,24 +224,17 @@ struct GDScriptFunction::VMThreadState {
 			}
 			GDScriptInstance *gds_instance = static_cast<GDScriptInstance *>(script_instance);
 			const StringName &method_name = callable->get_method_standard_unchecked();
-			if (unlikely(method_name == SceneStringName(_ready) || method_name == CoreStringName(free_))) {
-				return nullptr;
-			}
-			const GDScript *cursor = gds_instance->get_script_ptr();
-			while (cursor != nullptr) {
-				if (likely(cursor->is_valid())) {
-					HashMap<StringName, GDScriptFunction *>::ConstIterator entry = cursor->get_member_functions().find(method_name);
-					if (entry) {
-						target_function = entry->value;
-						target_instance = gds_instance;
-						break;
-					}
+			const GDScript *receiver = gds_instance->get_script_ptr();
+			if (likely(callable_method && receiver == callable_script && callable_epoch == GDScriptFunction::get_script_clear_epoch() && receiver->is_valid() && callable_method->name == method_name)) {
+				target_function = callable_method;
+			} else {
+				callable_method = static_cast<GDScriptFunction *>(gds_instance->resolve_cached_method(method_name, callable_script, callable_epoch));
+				if (!callable_method) {
+					return nullptr;
 				}
-				cursor = cursor->get_base_script_ptr();
+				target_function = callable_method;
 			}
-			if (target_function == nullptr) {
-				return nullptr;
-			}
+			target_instance = gds_instance;
 		} else {
 			return nullptr;
 		}
@@ -224,8 +245,7 @@ struct GDScriptFunction::VMThreadState {
 		if (unlikely(
 					target_function->_code_ptr == nullptr ||
 					target_function->is_vararg() ||
-					call_argc > target_function->_argument_count ||
-					call_argc < target_function->_argument_count - target_function->_default_arg_count ||
+					uint32_t(target_function->_argument_count - call_argc) > uint32_t(target_function->_default_arg_count) ||
 					call_depth >= GDScriptFunction::MAX_CALL_DEPTH ||
 					inline_frame_top >= static_cast<uint32_t>(GDScriptFunction::MAX_CALL_DEPTH) ||
 					callee_frame_bytes > VM_SINGLE_FRAME_ALLOCA_LIMIT ||
@@ -521,6 +541,12 @@ void GDScriptFunction::_profile_native_call(uint64_t p_t_taken, const String &p_
 }
 
 #endif // DEBUG_ENABLED
+
+void GDScriptFunction::_report_runtime_error(const String &p_message) const {
+	// Release records have no line opcodes. Report the function and script
+	// instead of fabricating a source line.
+	_err_print_error(String(name).utf8().get_data(), _script ? _script->get_path().utf8().get_data() : "", 0, p_message.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+}
 
 Variant GDScriptFunction::_get_default_variant_for_data_type(const GDScriptDataType &p_data_type) {
 	if (p_data_type.kind == GDScriptDataType::BUILTIN) {
@@ -1065,6 +1091,13 @@ static _NO_INLINE_ void _create_self_lambda_into(Variant *p_destination, GDScrip
 }
 
 Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state) {
+#ifndef DEBUG_ENABLED
+	// External synchronous calls can use the same exact-argument prologue
+	// as script calls. Resumes still enter through the saved frame.
+	if (native_entry && native_entry->synchronous && !p_state) {
+		return _call_nested(p_instance, p_args, p_argcount, r_err);
+	}
+#endif
 	return _call_vm(this, p_instance, p_args, p_argcount, r_err, p_state);
 }
 
@@ -1073,7 +1106,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 	OPCODES_TABLE;
 
-	if (!func->_code_ptr) {
+	if (!func->_code_ptr && !func->native_entry) {
 		return func->_get_default_variant_for_data_type(func->return_type);
 	}
 
@@ -1374,6 +1407,22 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	} \
 	ip += 1; // Offset to skip instruction argcount.
 
+// Decode the receiver and result addresses directly for calls ending in
+// these two slots. Only actual parameters need the argument pointer buffer.
+#define LOAD_CALL_ARGS \
+	const int instr_arg_count = code_ptr[ip + 1]; \
+	CHECK_SPACE(4 + instr_arg_count); \
+	GD_ERR_BREAK(instr_arg_count < 2); \
+	const int argc = instr_arg_count - 2; \
+	GET_VARIANT_PTR(base, argc + 1); \
+	GET_VARIANT_PTR(ret_slot, argc + 2); \
+	for (int i = 0; i < argc; ++i) { \
+		GET_VARIANT_PTR(arg, i + 1); \
+		instruction_args[i] = arg; \
+	} \
+	ip += 1 + instr_arg_count; \
+	GD_ERR_BREAK(argc != code_ptr[ip + 1]);
+
 #define GET_INSTRUCTION_ARG(m_v, m_idx) \
 	Variant *m_v = instruction_args[m_idx]
 
@@ -1394,6 +1443,94 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	bool awaited = false;
 	Variant *variant_addresses[ADDR_TYPE_MAX] = { stack, func->_constants_ptr, p_instance ? p_instance->members.ptrw() : nullptr };
 
+	// Both execution paths store live slots in an ordinary GDScriptFunctionState.
+	// For native functions ip is the generated continuation ordinal.
+	// Pass the active frame by value so that dispatch can keep hot pointers in registers.
+	auto suspend_call = [&](GDScriptFunction *suspended_func, GDScriptInstance *suspended_instance, Variant *suspended_stack, uint32_t suspended_alloca_size, int suspended_line, int suspended_defarg, Signal &sig, int p_resume) -> bool {
+		Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
+		gdfs->function = suspended_func;
+
+		gdfs->state.stack.resize(suspended_alloca_size);
+
+		// The caller reconstructs the three fixed slots on resume.
+		Variant *slots = reinterpret_cast<Variant *>(gdfs->state.stack.ptrw());
+		for (int i = FIXED_ADDRESSES_MAX; i < suspended_func->_stack_size; i++) {
+			if (suspended_func->native_entry) {
+				// The generated continuation has already returned its signal.
+				// Only the saved frame can access these slots from now on.
+				memnew_placement(slots + i, Variant);
+				VariantInternal::assign_move_fast(slots + i, suspended_stack[i]);
+			} else {
+				VariantInternal::construct_copy_fast(slots + i, suspended_stack + i);
+			}
+		}
+		gdfs->state.stack_size = suspended_func->_stack_size;
+		gdfs->state.ip = p_resume;
+		gdfs->state.line = suspended_line;
+		gdfs->state.script = suspended_func->_script;
+		{
+			MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
+			suspended_func->_script->pending_func_states.add(&gdfs->scripts_list);
+			if (suspended_instance) {
+				gdfs->state.instance = suspended_instance;
+				suspended_instance->pending_func_states.add(&gdfs->instances_list);
+			} else {
+				gdfs->state.instance = nullptr;
+			}
+		}
+#ifdef DEBUG_ENABLED
+		gdfs->state.function_name = suspended_func->name;
+		gdfs->state.script_path = suspended_func->_script->get_script_path();
+#endif
+		gdfs->state.defarg = suspended_defarg;
+
+		CallState *const current_state = (vm_state.inline_frame_top == cold_state.entry_inline_frame_top) ? p_state : nullptr;
+		if (current_state) {
+			// Pass down the signal from the first state.
+			gdfs->state.completed = current_state->completed;
+		} else {
+			gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
+		}
+
+		Variant state_variant(gdfs);
+		Callable callback = suspended_func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), SNAME("_signal_callback")).bind(state_variant);
+		if (cold_state.active_ret_slot != nullptr) {
+			VariantInternal::assign_move_fast(cold_state.active_ret_slot, state_variant);
+		}
+
+		Error err = sig.connect(callback, Object::CONNECT_ONE_SHOT);
+		if (err != OK) {
+#ifdef DEBUG_ENABLED
+			err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
+#endif
+			return false;
+		}
+
+		return true;
+	};
+
+	// A native record always has a null code pointer. All inline pushes require
+	// bytecode, so direct and cached calls share argument validation and cleanup.
+	if (unlikely(func->native_entry != nullptr)) {
+		GDScriptAOT::Suspension suspension{ p_state };
+		if (!GDScriptAOT::invoke(*func->native_entry, func, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, defarg, suspension, retvalue, r_err)) {
+			if (r_err.error == Callable::CallError::CALL_OK) {
+				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+			}
+			retvalue = func->_get_default_variant_for_data_type(func->return_type);
+			ERR_PRINT("Native script call failed: " + String(func->name));
+		} else if (suspension.next) {
+			// suspend_call replaces the return slot with the function state.
+			Variant pending;
+			VariantInternal::assign_move_fast(&pending, retvalue);
+			awaited = suspend_call(func, p_instance, stack, alloca_size, line, defarg, *VariantInternal::get_signal(&pending), suspension.next);
+			if (!awaited) {
+				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+				retvalue = func->_get_default_variant_for_data_type(func->return_type);
+			}
+		}
+		goto native_done;
+	}
 #ifdef DEBUG_ENABLED
 	OPCODE_WHILE(ip < func->_code_size) {
 		int last_opcode = code_ptr[ip];
@@ -1416,13 +1553,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				uint32_t op_signature = code_ptr[ip + 5];
 				uint32_t actual_signature = (a->get_type() << 8) | (b->get_type());
 
-#ifdef DEBUG_ENABLED
-				if (op == Variant::OP_DIVIDE || op == Variant::OP_MODULE) {
-					// Don't optimize division and modulo since there's not check for division by zero with validated calls.
+				// The validated evaluator assumes integer divisors are nonzero.
+				// A type match cannot prove this, including on a warm cache hit.
+				if (unlikely(op == Variant::OP_DIVIDE || op == Variant::OP_MODULE)) {
 					op_signature = 0xFFFF;
-					code_ptr[ip + 5] = op_signature;
 				}
-#endif
 
 				// Check if this is the first run. If so, store the current signature for the optimized path.
 				if (unlikely(op_signature == 0)) {
@@ -1476,6 +1611,10 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					Variant::evaluate(op, *a, *b, ret, valid);
 #else
 					Variant::evaluate(op, *a, *b, *dst, valid);
+					if (unlikely(!valid && (op == Variant::OP_DIVIDE || op == Variant::OP_MODULE))) {
+						func->_report_runtime_error(String(*dst) + " in operator '" + Variant::get_operator_name(op) + "'.");
+						OPCODE_BREAK;
+					}
 #endif
 #ifdef DEBUG_ENABLED
 					if (!valid) {
@@ -2996,22 +3135,28 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				GD_ERR_BREAK(to_type < 0 || to_type >= Variant::VARIANT_MAX);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
+#endif
 					OPCODE_BREAK;
 				}
-#endif
 
 				Callable::CallError err;
 				Variant::construct(to_type, *dst, (const Variant **)&src, 1, err);
 
+				if (unlikely(err.error != Callable::CallError::CALL_OK)) {
+					String message = "Invalid cast: could not convert value to '" + Variant::get_type_name(to_type) + "'.";
 #ifdef DEBUG_ENABLED
-				if (err.error != Callable::CallError::CALL_OK) {
-					err_text = "Invalid cast: could not convert value to '" + Variant::get_type_name(to_type) + "'.";
+					err_text = message;
+#else
+					func->_report_runtime_error(message);
+#endif
 					OPCODE_BREAK;
 				}
-#endif
 
 				ip += 4;
 			}
@@ -3026,16 +3171,23 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				GDScriptNativeClass *nc = Object::cast_to<GDScriptNativeClass>(to_type->operator Object *());
 				GD_ERR_BREAK(!nc);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
-					OPCODE_BREAK;
-				}
-				if (src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL) {
-					err_text = "Invalid cast: can't convert a non-object value to an object type.";
-					OPCODE_BREAK;
-				}
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
 #endif
+					OPCODE_BREAK;
+				}
+				if (unlikely(src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL)) {
+#ifdef DEBUG_ENABLED
+					err_text = "Invalid cast: can't convert a non-object value to an object type.";
+#else
+					func->_report_runtime_error("Invalid cast: can't convert a non-object value to an object type.");
+#endif
+					OPCODE_BREAK;
+				}
 				Object *src_obj = (src->get_type() == Variant::OBJECT) ? src->operator Object *() : nullptr;
 
 				if (src_obj && src_obj->get_class_name() != nc->get_name() && !ClassDB::is_parent_class(src_obj->get_class_name(), nc->get_name())) {
@@ -3058,16 +3210,23 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				GD_ERR_BREAK(!base_type);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
-					OPCODE_BREAK;
-				}
-				if (src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL) {
-					err_text = "Trying to assign a non-object value to a variable of type '" + base_type->get_path().get_file() + "'.";
-					OPCODE_BREAK;
-				}
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
 #endif
+					OPCODE_BREAK;
+				}
+				if (unlikely(src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL)) {
+#ifdef DEBUG_ENABLED
+					err_text = "Trying to assign a non-object value to a variable of type '" + base_type->get_path().get_file() + "'.";
+#else
+					func->_report_runtime_error("Invalid cast: can't convert a non-object value to an object type.");
+#endif
+					OPCODE_BREAK;
+				}
 
 				bool valid = false;
 
@@ -3238,19 +3397,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 #ifdef DEBUG_ENABLED
 				bool call_async = (code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
-				LOAD_INSTRUCTION_ARGS
-				CHECK_SPACE(3 + instr_arg_count);
-
-				ip += instr_arg_count;
-
-				int argc = code_ptr[ip + 1];
-				GD_ERR_BREAK(argc < 0);
-
+				LOAD_CALL_ARGS
 				int methodname_idx = code_ptr[ip + 2];
 				GD_ERR_BREAK(methodname_idx < 0 || methodname_idx >= func->_global_names_count);
 				const StringName *methodname = &func->_global_names_ptr[methodname_idx];
 
-				GET_INSTRUCTION_ARG(base, argc);
 				Variant **argptrs = instruction_args;
 
 #ifdef DEBUG_ENABLED
@@ -3327,7 +3478,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 						cold_state.pending_instance = vm_state.prepared_callable_instance;
 						cold_state.pending_args = vm_state.prepared_callable_args;
 						cold_state.pending_argc = vm_state.prepared_callable_argc;
-						cold_state.pending_ret_slot = call_ret ? instruction_args[argc + 1] : nullptr;
+						cold_state.pending_ret_slot = call_ret ? ret_slot : nullptr;
 						cold_state.pending_return_ip = ip + 3;
 #ifdef DEBUG_ENABLED
 						cold_state.pending_call_ret = call_ret;
@@ -3344,8 +3495,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					const bool can_inline_push = likely(
 							cached_gdscript_func->_code_ptr != nullptr &&
 							!cached_gdscript_func->is_vararg() &&
-							argc <= cached_gdscript_func->_argument_count &&
-							argc >= cached_gdscript_func->_argument_count - cached_gdscript_func->_default_arg_count &&
+							uint32_t(cached_gdscript_func->_argument_count - argc) <= uint32_t(cached_gdscript_func->_default_arg_count) &&
 							vm_state.call_depth < MAX_CALL_DEPTH &&
 							vm_state.inline_frame_top < static_cast<uint32_t>(MAX_CALL_DEPTH) &&
 							callee_frame_bytes <= VM_SINGLE_FRAME_ALLOCA_LIMIT &&
@@ -3380,7 +3530,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 							cold_state.pending_instance = gds_target_instance;
 							cold_state.pending_args = argptrs;
 							cold_state.pending_argc = argc;
-							cold_state.pending_ret_slot = call_ret ? instruction_args[argc + 1] : nullptr;
+							cold_state.pending_ret_slot = call_ret ? ret_slot : nullptr;
 							cold_state.pending_return_ip = ip + 3;
 #ifdef DEBUG_ENABLED
 							cold_state.pending_call_ret = call_ret;
@@ -3399,7 +3549,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				Callable::CallError err;
 
 				if (call_ret) {
-					GET_INSTRUCTION_ARG(ret, argc + 1);
+					Variant *ret = ret_slot;
 					if (likely(cached_gdscript_func != nullptr)) {
 						Variant call_result = cached_gdscript_func->call(gds_target_instance, (const Variant **)argptrs, argc, err);
 						VariantInternal::assign_move_fast(ret, call_result);
@@ -3506,6 +3656,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					}
 					OPCODE_BREAK;
 				}
+#else
+				if (unlikely(err.error == Callable::CallError::CALL_ERROR_INSTANCE_IS_NULL && base->get_type() == Variant::CALLABLE)) {
+					func->_report_runtime_error("Attempt to call function '" + String(*base) + "' on a null instance.");
+					OPCODE_BREAK;
+				}
 #endif // DEBUG_ENABLED
 
 				ip += 3;
@@ -3515,19 +3670,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			OPCODE(OPCODE_CALL_METHOD_BIND)
 			OPCODE(OPCODE_CALL_METHOD_BIND_RET) {
 				bool call_ret = (code_ptr[ip]) == OPCODE_CALL_METHOD_BIND_RET;
-				LOAD_INSTRUCTION_ARGS
-				CHECK_SPACE(3 + instr_arg_count);
-
-				ip += instr_arg_count;
-
-				int argc = code_ptr[ip + 1];
-				GD_ERR_BREAK(argc < 0);
+				LOAD_CALL_ARGS
 				GD_ERR_BREAK(code_ptr[ip + 2] < 0 || code_ptr[ip + 2] >= func->_methods_count);
 				MethodBind *method = func->_methods_ptr[code_ptr[ip + 2]];
 
 				GodotProfileZoneScriptSystemCall(method, func->source, func->name, method->get_name(), line);
-
-				GET_INSTRUCTION_ARG(base, argc);
 
 #ifdef DEBUG_ENABLED
 				bool freed = false;
@@ -3540,7 +3687,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					OPCODE_BREAK;
 				}
 #else
-				Object *base_obj = base->operator Object *();
+				Object *base_obj = base->get_type() == Variant::OBJECT && base->is_ref_counted() ? *VariantInternal::get_object(base) : base->operator Object *();
 #endif
 				Variant **argptrs = instruction_args;
 
@@ -3553,9 +3700,9 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				Callable::CallError err;
 				if (call_ret) {
-					GET_INSTRUCTION_ARG(ret, argc + 1);
+					Variant *ret = ret_slot;
 					bool handled_new = false;
-					if (unlikely(method == GDScript::get_new_method_bind() && base_obj->is_class_ptr(GDScript::get_class_ptr_static()))
+					if (unlikely(method == GDScript::get_new_method_bind() && base_obj && base_obj->is_class_ptr(GDScript::get_class_ptr_static()))
 #ifdef DEBUG_ENABLED
 							&& !GDScriptLanguage::get_singleton()->profiling
 #endif
@@ -4129,57 +4276,9 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				}
 
 				if (is_signal) {
-					Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
-					gdfs->function = func;
-
-					gdfs->state.stack.resize(alloca_size);
-
-					// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
-					for (int i = FIXED_ADDRESSES_MAX; i < func->_stack_size; i++) {
-						memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
-					}
-					gdfs->state.stack_size = func->_stack_size;
-					gdfs->state.ip = ip + 2;
-					gdfs->state.line = line;
-					gdfs->state.script = func->_script;
-					{
-						MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
-						func->_script->pending_func_states.add(&gdfs->scripts_list);
-						if (p_instance) {
-							gdfs->state.instance = p_instance;
-							p_instance->pending_func_states.add(&gdfs->instances_list);
-						} else {
-							gdfs->state.instance = nullptr;
-						}
-					}
-#ifdef DEBUG_ENABLED
-					gdfs->state.function_name = func->name;
-					gdfs->state.script_path = func->_script->get_script_path();
-#endif
-					gdfs->state.defarg = defarg;
-					gdfs->function = func;
-
-					CallState *const current_state = (vm_state.inline_frame_top == cold_state.entry_inline_frame_top) ? p_state : nullptr;
-					if (current_state) {
-						// Pass down the signal from the first state.
-						gdfs->state.completed = current_state->completed;
-					} else {
-						gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
-					}
-
-					Variant state_variant(gdfs);
-					if (cold_state.active_ret_slot != nullptr) {
-						*cold_state.active_ret_slot = state_variant;
-					}
-
-					Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(state_variant), Object::CONNECT_ONE_SHOT);
-					if (err != OK) {
-#ifdef DEBUG_ENABLED
-						err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
-#endif
+					if (!suspend_call(func, p_instance, stack, alloca_size, line, defarg, sig, ip + 2)) {
 						OPCODE_BREAK;
 					}
-
 					awaited = true;
 
 #ifdef DEBUG_ENABLED
@@ -5829,6 +5928,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	}
 
 	OPCODES_OUT
+native_done:
 #ifdef DEBUG_ENABLED
 	if (GDScriptLanguage::get_singleton()->profiling) {
 		uint64_t time_taken = OS::get_singleton()->get_ticks_usec() - function_start_time;
@@ -5879,4 +5979,68 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	vm_state.call_depth--;
 
 	return retvalue;
+}
+
+Variant GDScriptFunction::_call_nested(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err) {
+#ifndef DEBUG_ENABLED
+	// A synchronous native call needs neither an interpreter
+	// dispatch frame nor a continuation. Keep the VM slab, lifetime and
+	// depth limits, and defer conversions to the ordinary call prologue.
+	if (native_entry && native_entry->synchronous && p_argcount == _argument_count && !is_vararg() && _frame_bytes && _frame_bytes <= VM_SINGLE_FRAME_ALLOCA_LIMIT && !GDScriptLanguage::get_singleton()->should_track_call_stack()) {
+		VMThreadState &state = _get_vm_thread_state();
+		if (likely(state.buffer && state.call_depth < MAX_CALL_DEPTH && state.alloca_bytes_in_use <= VM_TOTAL_ALLOCA_BUDGET - _frame_bytes)) {
+			for (int i = 0; i < p_argcount; ++i) {
+				const Variant &arg = *p_args[i];
+				if (_all_args_fast_check) {
+					const uint8_t expected = _fast_arg_types[i];
+					if (unlikely(expected != Variant::NIL && expected != uint8_t(arg.get_type()))) {
+						return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
+					}
+				} else if (!argument_types[i].is_type_exact_fast(arg)) {
+					return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
+				}
+			}
+			VMFrameMemoryGuard memory(state);
+			Variant *stack = reinterpret_cast<Variant *>(memory.allocate_slab(_frame_bytes));
+			if (likely(stack)) {
+				state.call_depth++;
+				for (int i = 0; i < p_argcount; ++i) {
+					VariantInternal::construct_copy_fast(&stack[FIXED_ADDRESSES_MAX + i], p_args[i]);
+				}
+				const int start = FIXED_ADDRESSES_MAX + p_argcount;
+				_vm_zero_variant_slots(stack + start, _stack_size - start);
+				const bool pin_self = p_instance && p_instance->owner->is_ref_counted();
+				if (pin_self) {
+					memnew_placement(&stack[ADDR_STACK_SELF], Variant(p_instance->owner));
+				} else {
+					memnew_placement(&stack[ADDR_STACK_SELF], Variant);
+					if (p_instance) {
+						VariantInternal::object_assign_without_ref_unsafe(&stack[ADDR_STACK_SELF], p_instance->owner);
+					}
+				}
+				memnew_placement(&stack[ADDR_STACK_CLASS], Variant);
+				VariantInternal::object_assign_without_ref_unsafe(&stack[ADDR_STACK_CLASS], p_instance ? p_instance->script.ptr() : _script);
+				memnew_placement(&stack[ADDR_STACK_NIL], Variant);
+
+				GDScriptAOT::Suspension suspension{ nullptr };
+				r_err.error = Callable::CallError::CALL_OK;
+				Variant result;
+				if (unlikely(!GDScriptAOT::invoke(*native_entry, this, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, 0, suspension, result, r_err) || suspension.next)) {
+					r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+					result = _get_default_variant_for_data_type(return_type);
+					ERR_PRINT("Native script call failed: " + String(name));
+				}
+				if (pin_self) {
+					stack[ADDR_STACK_SELF].~Variant();
+				}
+				for (int i = FIXED_ADDRESSES_MAX; i < _stack_size; ++i) {
+					stack[i].~Variant();
+				}
+				state.call_depth--;
+				return result;
+			}
+		}
+	}
+#endif
+	return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
 }

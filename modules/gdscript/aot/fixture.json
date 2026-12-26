@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "source": "extends RefCounted\nstatic func twice(x: int) -> int:\n\treturn x + x\nstatic func run() -> int:\n\treturn twice(7)\n",
+  "required": [
+    "twice"
+  ],
+  "bytecode": [
+    "run"
+  ],
+  "result": 14,
+  "diagnostics": [
+    "abstract"
+  ],
+  "reference": "bool twice(GDScriptNative::Frame &f, uint32_t) { return f.evaluate(4, 6, 3, 3) && f.finish(4); }",
+  "binding": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "1111111111111111111111111111111111111111111111111111111111111111",
+    5,
+    "twice"
+  ]
+}

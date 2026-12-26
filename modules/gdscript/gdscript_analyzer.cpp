@@ -2480,7 +2480,7 @@ void GDScriptAnalyzer::resolve_match_pattern(GDScriptParser::PatternNode *p_matc
 						}
 					}
 					if (!expr || expr->type != GDScriptParser::Node::IDENTIFIER) {
-						push_error(R"(Expression in match pattern must be a constant expression, an identifier, or an attribute access ("A.B").)", expr);
+						push_error(R"(Expression in match pattern must be a constant expression, an identifier, or an attribute access ("A.B").)", p_match_pattern->expression);
 					}
 				}
 			}

@@ -168,7 +168,8 @@ const char *GDScriptTokenizer::Token::get_name() const {
 String GDScriptTokenizer::Token::get_debug_name() const {
 	switch (type) {
 		case IDENTIFIER:
-			return vformat(R"(identifier "%s")", source);
+			// Binary tokens retain the identifier but omit its source slice.
+			return vformat(R"(identifier "%s")", source.is_empty() ? String(literal) : source);
 		default:
 			return vformat(R"("%s")", get_name());
 	}

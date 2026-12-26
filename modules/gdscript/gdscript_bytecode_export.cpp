@@ -33,6 +33,9 @@
 #ifdef GDSCRIPT_BYTECODE_EXPORT_ENABLED
 
 #include "gdscript_bytecode_abi.gen.h"
+#ifdef TOOLS_ENABLED
+#include "gdscript_aot_export.h"
+#endif
 #include "gdscript_utility_callable.h"
 
 #include "core/config/engine.h"
@@ -157,6 +160,7 @@ class GDScriptBytecodeExporter::ExportContext {
 	GDScriptBytecodeExporter::Options options;
 	String *error_message = nullptr;
 
+	bool mixed = false;
 	Vector<const GDScript *> local_classes;
 	HashMap<const GDScript *, uint32_t> local_class_indices;
 	HashMap<const Object *, StringName> engine_singleton_names;
@@ -724,14 +728,20 @@ class GDScriptBytecodeExporter::ExportContext {
 			return fail(ERR_INVALID_DATA, vformat("Function \"%s\" code size out of bounds.", String(p_function->name)));
 		}
 
+		Dictionary native;
+#ifdef TOOLS_ENABLED
+		if (mixed) {
+			native = GDScriptAOTExport::selected(p_function);
+		}
+#endif
 		r_writer.write_u32(intern_string_name(p_function->name));
 		r_writer.write_bool(p_function->_static);
 		const int32_t serialized_initial_line = (options.release_profile && !options.emit_line_opcodes) ? 0 : MAX(0, p_function->_initial_line);
 		r_writer.write_i32(serialized_initial_line);
 		r_writer.write_i32(static_cast<int32_t>(p_function->_argument_count));
 		r_writer.write_i32(static_cast<int32_t>(p_function->_vararg_index));
-		r_writer.write_i32(static_cast<int32_t>(p_function->_stack_size));
-		r_writer.write_i32(static_cast<int32_t>(p_function->_instruction_args_size));
+		r_writer.write_i32(native.is_empty() ? p_function->_stack_size : GDScriptFunction::FIXED_ADDRESSES_MAX + p_function->_argument_count + (p_function->is_vararg() ? 1 : 0));
+		r_writer.write_i32(native.is_empty() ? p_function->_instruction_args_size : 0);
 
 		r_writer.write_u32(static_cast<uint32_t>(p_function->argument_types.size()));
 		for (int index = 0; index < p_function->argument_types.size(); index++) {
@@ -754,6 +764,17 @@ class GDScriptBytecodeExporter::ExportContext {
 		Error rpc_error = write_tagged_variant(r_writer, p_function->rpc_config, 0, true);
 		if (rpc_error != OK) {
 			return rpc_error;
+		}
+
+		if (mixed) {
+			r_writer.write_bool(!native.is_empty());
+			if (!native.is_empty()) {
+				// End the record before interning any body-only data.
+				r_writer.write_utf8_string(native["build"]);
+				r_writer.write_utf8_string(native["id"]);
+				r_writer.write_utf8_string(native["signature"]);
+				return write_lambdas(r_writer, p_owning_script, p_function, p_lambda_depth);
+			}
 		}
 
 		r_writer.write_u32(static_cast<uint32_t>(p_function->temporary_slots.size()));
@@ -892,7 +913,10 @@ class GDScriptBytecodeExporter::ExportContext {
 			r_writer.write_u32(intern_string_name(store_fixup.global_name));
 		}
 
-		// Nested lambdas.
+		return write_lambdas(r_writer, p_owning_script, p_function, p_lambda_depth);
+	}
+
+	Error write_lambdas(BytecodeWriter &r_writer, const GDScript *p_owning_script, const GDScriptFunction *p_function, uint32_t p_lambda_depth) {
 		r_writer.write_u32(static_cast<uint32_t>(p_function->lambdas.size()));
 		for (int index = 0; index < p_function->lambdas.size(); index++) {
 			GDScriptFunction *lambda_function = p_function->lambdas[index];
@@ -1039,6 +1063,29 @@ public:
 		}
 	}
 
+	Error literals(const GDScriptFunction *p_fn, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
+		Error err = collect_local_classes(root_script, 0);
+		ERR_FAIL_COND_V(err != OK, err);
+		BytecodeWriter body;
+		for (const Variant &constant : p_fn->constants) {
+			err = write_tagged_variant(body, constant, 0, false);
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		for (const GDScriptDataType &type : p_types) {
+			err = write_data_type(body, type, 0, false);
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		BytecodeWriter output;
+		output.write_u32(SECTION_STRING_TABLE);
+		output.write_u32(string_table.size());
+		for (const String &name : string_table) {
+			output.write_utf8_string(name);
+		}
+		output.write_raw(body.get_bytes().ptr(), body.get_bytes().size());
+		r_buffer = output.get_bytes();
+		return OK;
+	}
+
 	Error serialize(Vector<uint8_t> &r_buffer) {
 		if (root_script == nullptr || !root_script->is_valid()) {
 			return fail(ERR_INVALID_PARAMETER, "Cannot serialize null or invalid GDScript.");
@@ -1052,6 +1099,9 @@ public:
 			return collect_error;
 		}
 
+#ifdef TOOLS_ENABLED
+		mixed = GDScriptAOTExport::mixed(root_script);
+#endif
 		// Encode SECTION_SKELETON and SECTION_CLASS_BODIES into a scratch buffer first so
 		// SECTION_STRING_TABLE and SECTION_DEPENDENCIES can be spliced ahead of them.
 		BytecodeWriter body_scratch;
@@ -1113,7 +1163,7 @@ public:
 		} else {
 			output.write_raw(MAGIC, 4);
 		}
-		output.write_u32(FORMAT_VERSION);
+		output.write_u32(mixed ? GDScriptNative::FORMAT : FORMAT_VERSION);
 		output.write_raw(GDSCRIPT_BYTECODE_ABI_ID, 16);
 		output.write_u8(static_cast<uint8_t>(sizeof(real_t)));
 		output.write_u32(static_cast<uint32_t>(GDScriptFunction::OPCODE_END));
@@ -1214,6 +1264,11 @@ public:
 		return false;
 	}
 };
+
+Error GDScriptBytecodeExporter::native_literals(const GDScriptFunction *p_function, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
+	ExportContext context(p_function->get_script()->get_root_script(), Options(), nullptr);
+	return context.literals(p_function, p_types, r_buffer);
+}
 
 bool GDScriptBytecodeExporter::detect_static_data(const Ref<GDScript> &p_script) {
 	return ExportContext::detect_class_static_data(p_script.ptr());

@@ -33,6 +33,7 @@
 #ifdef TOOLS_ENABLED
 
 #include "../gdscript.h"
+#include "../gdscript_aot_export.h"
 #include "../gdscript_bytecode_export.h"
 #include "../gdscript_cache.h"
 #include "../gdscript_export_compile_session.h"
@@ -216,6 +217,10 @@ void EditorExportGDScript::_export_begin(const HashSet<String> &p_features, bool
 	}
 
 	if (_is_compiled_bytecode_mode(script_mode)) {
+		if (GDScriptAOTExport::begin(preset->get_name(), p_features) != OK || (GDScriptAOTExport::active() && (p_debug || script_mode != EditorExportPreset::MODE_SCRIPT_COMPILED_BYTECODE_COMPRESSED))) {
+			fail_export(ERR_INVALID_DATA, "AOT", "Invalid planning or selection options.");
+			return;
+		}
 		compile_session = memnew(GDScriptExportCompileSession(!export_debug));
 	}
 }
@@ -252,6 +257,11 @@ void EditorExportGDScript::_export_file_compiled_bytecode(const String &p_path) 
 				ERR_INVALID_DATA,
 				TTR("Compiled Script Export"),
 				vformat(TTR("Script \"%s\" references editor-only or unsupported named globals that are unavailable in exported bytecode: %s."), p_path, String(", ").join(global_names)));
+		return;
+	}
+
+	if (GDScriptAOTExport::inventory(p_path, compiled_script) != OK) {
+		fail_export(ERR_INVALID_DATA, "AOT", "Inconsistent compiler inventory for " + p_path);
 		return;
 	}
 
@@ -318,6 +328,9 @@ void EditorExportGDScript::_validate_exported_file(const String &p_source_path, 
 }
 
 void EditorExportGDScript::_export_end() {
+	if (GDScriptAOTExport::finish() != OK) {
+		fail_export(ERR_INVALID_DATA, "AOT", "Incomplete native export selection.");
+	}
 	_reset_compile_session();
 	export_debug = false;
 	script_mode = DEFAULT_SCRIPT_MODE;
