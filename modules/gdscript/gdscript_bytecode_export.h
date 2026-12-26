@@ -52,6 +52,7 @@ public:
 		GDScriptBytecodeFormat::CompressionMode compression_mode = GDScriptBytecodeFormat::COMPRESSION_NONE;
 	};
 
+	static Error native_literals(const GDScriptFunction *p_function, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer);
 	static bool detect_static_data(const Ref<GDScript> &p_script);
 	static Vector<StringName> collect_unsupported_named_globals(const Ref<GDScript> &p_script);
 

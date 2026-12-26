@@ -1,7 +1,7 @@
 {
-  "version": 1,
-  "abi": 1,
-  "format": 65537,
+  "version": 2,
+  "abi": 2,
+  "format": 65538,
   "section": ".gdscript_aot",
   "address": [
     "self",

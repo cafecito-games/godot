@@ -740,7 +740,7 @@ class GDScriptBytecodeExporter::ExportContext {
 		r_writer.write_i32(serialized_initial_line);
 		r_writer.write_i32(static_cast<int32_t>(p_function->_argument_count));
 		r_writer.write_i32(static_cast<int32_t>(p_function->_vararg_index));
-		r_writer.write_i32(native.is_empty() ? p_function->_stack_size : GDScriptFunction::FIXED_ADDRESSES_MAX + p_function->_argument_count);
+		r_writer.write_i32(native.is_empty() ? p_function->_stack_size : GDScriptFunction::FIXED_ADDRESSES_MAX + p_function->_argument_count + (p_function->is_vararg() ? 1 : 0));
 		r_writer.write_i32(native.is_empty() ? p_function->_instruction_args_size : 0);
 
 		r_writer.write_u32(static_cast<uint32_t>(p_function->argument_types.size()));
@@ -773,7 +773,7 @@ class GDScriptBytecodeExporter::ExportContext {
 				r_writer.write_utf8_string(native["build"]);
 				r_writer.write_utf8_string(native["id"]);
 				r_writer.write_utf8_string(native["signature"]);
-				return OK;
+				return write_lambdas(r_writer, p_owning_script, p_function, p_lambda_depth);
 			}
 		}
 
@@ -913,7 +913,10 @@ class GDScriptBytecodeExporter::ExportContext {
 			r_writer.write_u32(intern_string_name(store_fixup.global_name));
 		}
 
-		// Nested lambdas.
+		return write_lambdas(r_writer, p_owning_script, p_function, p_lambda_depth);
+	}
+
+	Error write_lambdas(BytecodeWriter &r_writer, const GDScript *p_owning_script, const GDScriptFunction *p_function, uint32_t p_lambda_depth) {
 		r_writer.write_u32(static_cast<uint32_t>(p_function->lambdas.size()));
 		for (int index = 0; index < p_function->lambdas.size(); index++) {
 			GDScriptFunction *lambda_function = p_function->lambdas[index];
@@ -1060,6 +1063,29 @@ public:
 		}
 	}
 
+	Error literals(const GDScriptFunction *p_fn, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
+		Error err = collect_local_classes(root_script, 0);
+		ERR_FAIL_COND_V(err != OK, err);
+		BytecodeWriter body;
+		for (const Variant &constant : p_fn->constants) {
+			err = write_tagged_variant(body, constant, 0, false);
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		for (const GDScriptDataType &type : p_types) {
+			err = write_data_type(body, type, 0, false);
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		BytecodeWriter output;
+		output.write_u32(SECTION_STRING_TABLE);
+		output.write_u32(string_table.size());
+		for (const String &name : string_table) {
+			output.write_utf8_string(name);
+		}
+		output.write_raw(body.get_bytes().ptr(), body.get_bytes().size());
+		r_buffer = output.get_bytes();
+		return OK;
+	}
+
 	Error serialize(Vector<uint8_t> &r_buffer) {
 		if (root_script == nullptr || !root_script->is_valid()) {
 			return fail(ERR_INVALID_PARAMETER, "Cannot serialize null or invalid GDScript.");
@@ -1074,13 +1100,7 @@ public:
 		}
 
 #ifdef TOOLS_ENABLED
-		if (GDScriptAOTExport::active()) {
-			for (const GDScript *script : local_classes) {
-				for (const auto &member : script->get_member_functions()) {
-					mixed |= !GDScriptAOTExport::selected(member.value).is_empty();
-				}
-			}
-		}
+		mixed = GDScriptAOTExport::mixed(root_script);
 #endif
 		// Encode SECTION_SKELETON and SECTION_CLASS_BODIES into a scratch buffer first so
 		// SECTION_STRING_TABLE and SECTION_DEPENDENCIES can be spliced ahead of them.
@@ -1244,6 +1264,11 @@ public:
 		return false;
 	}
 };
+
+Error GDScriptBytecodeExporter::native_literals(const GDScriptFunction *p_function, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
+	ExportContext context(p_function->get_script()->get_root_script(), Options(), nullptr);
+	return context.literals(p_function, p_types, r_buffer);
+}
 
 bool GDScriptBytecodeExporter::detect_static_data(const Ref<GDScript> &p_script) {
 	return ExportContext::detect_class_static_data(p_script.ptr());

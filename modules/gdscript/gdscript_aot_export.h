@@ -40,6 +40,7 @@ public:
 	static bool capture(const String &p_path);
 	static GDScriptCodeGenerator *generator(int p_line, int p_end);
 	static Error inventory(const String &p_path, const Ref<GDScript> &p_script);
+	static bool mixed(const GDScript *p_root);
 	static Dictionary selected(const GDScriptFunction *p_function);
 	static Error finish();
 	static Error inspect(const String &p_path, const String &p_report);

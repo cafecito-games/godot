@@ -31,9 +31,13 @@
 #include "gdscript_aot.h"
 
 #include "gdscript.h"
+#include "gdscript_lambda_callable.h"
+#include "gdscript_utility_functions.h"
 
-#include "core/io/marshalls.h"
+#include "core/object/class_db.h"
+#include "core/object/method_bind.h"
 #include "core/variant/variant.h"
+#include "core/variant/variant_internal.h"
 
 namespace {
 const GDScriptNative::Registry *registry = nullptr;
@@ -47,28 +51,67 @@ struct NativeCall {
 	Variant &result;
 	Callable::CallError &error;
 	Variant discard;
+	Variant *constants;
+	const StringName *names;
+	const GDScriptDataType *types;
+	const GDScriptNative::Binding &binding;
 	bool valid = true;
 
+	const StringName &name(uint32_t p_index) {
+		if (unlikely(p_index >= binding.name_count)) {
+			valid = false;
+			static const StringName empty;
+			return empty;
+		}
+		return names[p_index];
+	}
+
 	Variant &slot(uint32_t p_slot) {
+		if (likely(p_slot < binding.slots)) {
+			return stack[p_slot];
+		}
 		if (p_slot & GDScriptNative::MEMBER) {
 			uint32_t index = p_slot & ~GDScriptNative::MEMBER;
 			if (index < member_count) {
 				return members[index];
 			}
-		} else if (p_slot < uint32_t(function->get_max_stack_size())) {
-			return stack[p_slot];
+		} else if ((p_slot ^ GDScriptNative::CONSTANT) < binding.constant_count) {
+			return constants[p_slot ^ GDScriptNative::CONSTANT];
 		}
 		valid = false;
 		return discard;
 	}
 
 	Variant &target(uint32_t p_slot) {
+		if (unlikely(p_slot & GDScriptNative::CONSTANT)) {
+			valid = false;
+			return discard;
+		}
 		return p_slot == GDScriptNative::NIL ? discard : slot(p_slot);
 	}
 
+	GDScriptDataType type(uint32_t p_index) {
+		if (p_index >= 256 && p_index - 256 < binding.type_count) {
+			return types[p_index - 256];
+		}
+		GDScriptDataType result;
+		if (p_index >= Variant::VARIANT_MAX) {
+			valid = false;
+		} else if (p_index) {
+			result.kind = GDScriptDataType::BUILTIN;
+			result.builtin_type = Variant::Type(p_index);
+		}
+		return result;
+	}
+
 	bool convert(Variant &r_dst, const Variant &p_src, int32_t p_type) {
-		if (p_type <= 0 || p_type == p_src.get_type()) {
-			r_dst = p_src;
+		if (p_type >= 256) {
+			if (!type(p_type).is_type(p_src)) {
+				return false;
+			}
+			VariantInternal::assign_fast(&r_dst, &p_src);
+		} else if (p_type <= 0 || p_type == p_src.get_type()) {
+			VariantInternal::assign_fast(&r_dst, &p_src);
 		} else {
 			const Variant *arg = &p_src;
 			Variant converted;
@@ -119,6 +162,15 @@ bool GDScriptAOT::valid_registry(const GDScriptNative::Registry &p_registry) {
 	}
 	for (uint32_t i = 0; i < p_registry.count; i++) {
 		const GDScriptNative::Binding &entry = p_registry.bindings[i];
+		if ((entry.literal_bytes && !entry.literals) || (!entry.literal_bytes && (entry.constant_count || entry.type_count)) ||
+				entry.literal_bytes > (1u << 26) || entry.name_count > (1u << 20) || (entry.name_count && !entry.names)) {
+			return false;
+		}
+		for (uint32_t j = 0; j < entry.name_count; j++) {
+			if (!entry.names[j]) {
+				return false;
+			}
+		}
 		if (!valid_identity(entry.id) || !valid_identity(entry.signature) || !entry.entry || entry.slots < 3 || (i && strcmp(p_registry.bindings[i - 1].id, entry.id) >= 0)) {
 			return false;
 		}
@@ -139,35 +191,58 @@ const GDScriptNative::Binding *GDScriptAOT::resolve(const String &p_build, const
 	if (!registry || invalid_registry || p_build != registry->build) {
 		return nullptr;
 	}
-	for (uint32_t i = 0; i < registry->count; i++) {
+	uint32_t lo = 0;
+	uint32_t hi = registry->count;
+	const CharString id = p_id.utf8();
+	while (lo < hi) {
+		uint32_t i = lo + (hi - lo) / 2;
 		const GDScriptNative::Binding &entry = registry->bindings[i];
-		if (p_id == entry.id && p_signature == entry.signature) {
-			return &entry;
+		int order = strcmp(id.get_data(), entry.id);
+		if (order == 0) {
+			return p_signature == entry.signature ? &entry : nullptr;
+		}
+		if (order < 0) {
+			hi = i;
+		} else {
+			lo = i + 1;
 		}
 	}
 	return nullptr;
 }
 
 bool GDScriptAOT::invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Variant &r_result, Callable::CallError &r_error) {
-	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant() };
+	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native };
 	GDScriptNative::Frame frame(&call);
 	return p_native.entry(frame, p_missing) && call.valid && r_error.error == Callable::CallError::CALL_OK;
 }
 
 namespace GDScriptNative {
-bool Frame::literal(Slot p_dst, const uint8_t *p_data, uint32_t p_size) {
-	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	int used = 0;
-	return decode_variant(ctx.target(p_dst), p_data, p_size, &used, false) == OK && uint32_t(used) == p_size && ctx.valid;
-}
-
-bool Frame::local_class(Slot p_dst, const char *p_name) {
-	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	GDScript *script = ctx.function->get_script()->get_root_script()->find_class(String::utf8(p_name));
-	if (!script) {
+bool Frame::read_int(Slot p_slot, int64_t &r_value) const {
+	const Variant &v = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (v.get_type() != Variant::INT) {
 		return false;
 	}
-	ctx.target(p_dst) = Ref<GDScript>(script);
+	r_value = *VariantInternal::get_int(&v);
+	return true;
+}
+
+bool Frame::exact_class() const {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	return *VariantInternal::get_object(&ctx.stack[1]) == ctx.function->get_script();
+}
+
+bool Frame::assign_int(Slot p_slot, int64_t p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &dst = ctx.target(p_slot);
+	VariantInternal::initialize(&dst, Variant::INT);
+	*VariantInternal::get_int(&dst) = p_value;
+	return ctx.valid;
+}
+
+bool Frame::finish_int(int64_t p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	VariantInternal::initialize(&ctx.result, Variant::INT);
+	*VariantInternal::get_int(&ctx.result) = p_value;
 	return ctx.valid;
 }
 
@@ -178,12 +253,15 @@ bool Frame::assign(Slot p_dst, Slot p_src, int32_t p_convert) {
 
 bool Frame::boolean(Slot p_dst, bool p_value) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	ctx.target(p_dst) = p_value;
+	Variant &dst = ctx.target(p_dst);
+	VariantInternal::initialize(&dst, Variant::BOOL);
+	*VariantInternal::get_bool(&dst) = p_value;
 	return ctx.valid;
 }
 
 bool Frame::truth(Slot p_src) const {
-	return static_cast<NativeCall *>(state)->slot(p_src).booleanize();
+	const Variant &v = static_cast<NativeCall *>(state)->slot(p_src);
+	return v.get_type() == Variant::BOOL ? *VariantInternal::get_bool(&v) : v.booleanize();
 }
 
 bool Frame::shared(Slot p_src) const {
@@ -191,7 +269,21 @@ bool Frame::shared(Slot p_src) const {
 }
 
 bool Frame::test(Slot p_dst, Slot p_src, uint32_t p_type) {
-	return boolean(p_dst, static_cast<NativeCall *>(state)->slot(p_src).get_type() == p_type);
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const Variant &src = ctx.slot(p_src);
+	if (p_type < 256) {
+		return boolean(p_dst, src.get_type() == p_type);
+	}
+	const GDScriptDataType type = ctx.type(p_type);
+	return boolean(p_dst, (type.kind == GDScriptDataType::BUILTIN || src.get_validated_object() != nullptr) && type.is_type(src));
+}
+
+bool Frame::cast(Slot p_dst, Slot p_src, uint32_t p_type) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	if (p_type < 256) {
+		return assign(p_dst, p_src, p_type);
+	}
+	return assign(p_dst, ctx.type(p_type).is_type(ctx.slot(p_src)) ? p_src : NIL);
 }
 
 bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right) {
@@ -219,26 +311,29 @@ bool Frame::set(Slot p_base, Slot p_index, Slot p_value) {
 	return valid && ctx.valid;
 }
 
-bool Frame::get_named(Slot p_dst, Slot p_base, const char *p_name) {
+bool Frame::get_named(Slot p_dst, Slot p_base, uint32_t p_name) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
-	ctx.target(p_dst) = ctx.slot(p_base).get_named(StringName(String::utf8(p_name)), valid);
+	ctx.target(p_dst) = ctx.slot(p_base).get_named(ctx.name(p_name), valid);
 	return valid && ctx.valid;
 }
 
-bool Frame::set_named(Slot p_base, const char *p_name, Slot p_src) {
+bool Frame::set_named(Slot p_base, uint32_t p_name, Slot p_src) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
-	ctx.slot(p_base).set_named(StringName(String::utf8(p_name)), ctx.slot(p_src), valid);
+	ctx.slot(p_base).set_named(ctx.name(p_name), ctx.slot(p_src), valid);
 	return valid && ctx.valid;
 }
 
 template <typename F>
 static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_call) {
-	if (p_args.size() > 32) {
-		return false;
+	const Variant *small[8];
+	Vector<const Variant *> large;
+	const Variant **args = small;
+	if (p_args.size() > 8) {
+		large.resize(p_args.size());
+		args = large.ptrw();
 	}
-	const Variant *args[32];
 	int count = 0;
 	for (Slot slot : p_args) {
 		args[count++] = &p_ctx.slot(slot);
@@ -249,22 +344,39 @@ static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_cal
 		return false;
 	}
 	if (p_dst != NIL) {
-		p_ctx.target(p_dst) = result;
+		p_ctx.target(p_dst) = std::move(result);
 	}
 	return p_ctx.valid;
 }
 
-bool Frame::call(Slot p_dst, Slot p_base, const char *p_method, Args p_args) {
+bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		ctx.slot(p_base).callp(StringName(String::utf8(p_method)), p_values, p_count, r_result, ctx.error);
+		Variant &base = ctx.slot(p_base);
+		const StringName &method = ctx.name(p_method);
+		if (base.get_type() == Variant::OBJECT && ctx.valid) {
+			Object *object = base.is_ref_counted() ? *VariantInternal::get_object(&base) : base.get_validated_object();
+			ScriptInstance *instance = object ? object->get_script_instance() : nullptr;
+			if (instance && instance->get_language() == GDScriptLanguage::get_singleton() && !instance->is_placeholder()) {
+				GDScriptInstance *gds = static_cast<GDScriptInstance *>(instance);
+				const GDScript *script = gds->get_script_ptr();
+				if (script && script->is_valid()) {
+					GDScriptFunction *fn = ctx.function->_resolve_gdscript_call_cached(p_method, script);
+					if (fn) {
+						r_result = fn->call(gds, p_values, p_count, ctx.error);
+						return;
+					}
+				}
+			}
+		}
+		base.callp(method, p_values, p_count, r_result, ctx.error);
 	});
 }
 
-bool Frame::utility(Slot p_dst, const char *p_name, Args p_args) {
+bool Frame::utility(Slot p_dst, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		Variant::call_utility_function(StringName(String::utf8(p_name)), &r_result, p_values, p_count, ctx.error);
+		Variant::call_utility_function(ctx.name(p_name), &r_result, p_values, p_count, ctx.error);
 	});
 }
 
@@ -275,11 +387,140 @@ bool Frame::construct(Slot p_dst, uint32_t p_type, Args p_args) {
 	});
 }
 
+bool Frame::script_utility(Slot p_dst, uint32_t p_name, Args p_args) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	GDScriptUtilityFunctions::FunctionPtr function = GDScriptUtilityFunctions::get_function(ctx.name(p_name));
+	return function && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+		function(&r_result, p_values, p_count, ctx.error);
+	});
+}
+
+bool Frame::builtin_static(Slot p_dst, uint32_t p_type, uint32_t p_name, Args p_args) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+		Variant::call_static(Variant::Type(p_type), ctx.name(p_name), p_values, p_count, r_result, ctx.error);
+	});
+}
+
+bool Frame::native_static(Slot p_dst, uint32_t p_class, uint32_t p_name, Args p_args) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	MethodBind *bind = ClassDB::get_method(ctx.name(p_class), ctx.name(p_name));
+	return bind && bind->is_static() && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+		r_result = bind->call(nullptr, p_values, p_count, ctx.error);
+	});
+}
+
+bool Frame::script_static(Slot p_value, Slot p_class, uint32_t p_index, bool p_set) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	GDScript *script = Object::cast_to<GDScript>(ctx.slot(p_class).get_validated_object());
+	if (!script || p_index >= uint32_t(script->static_variables.size())) {
+		return false;
+	}
+	if (p_set) {
+		script->static_variables.write[p_index] = ctx.slot(p_value);
+	} else {
+		ctx.target(p_value) = script->static_variables[p_index];
+	}
+	return ctx.valid;
+}
+
+bool Frame::member(Slot p_value, uint32_t p_name, bool p_set) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Object *owner = ctx.slot(0).get_validated_object();
+	bool valid = false;
+	if (!owner) {
+		return false;
+	}
+	if (p_set) {
+		ClassDB::set_property(owner, ctx.name(p_name), ctx.slot(p_value), &valid);
+	} else {
+		valid = ClassDB::get_property(owner, ctx.name(p_name), ctx.target(p_value));
+	}
+	return ctx.valid && valid;
+}
+
+bool Frame::super_call(Slot p_dst, uint32_t p_method, Args p_args) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const StringName &method = ctx.name(p_method);
+	Object *owner = ctx.stack[0].get_validated_object();
+	ScriptInstance *instance = owner ? owner->get_script_instance() : nullptr;
+	if (instance && (instance->get_language() != GDScriptLanguage::get_singleton() || instance->is_placeholder())) {
+		return false;
+	}
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+		GDScript *script = ctx.function->get_script();
+		while (script->base.is_valid()) {
+			script = script->base.ptr();
+			GDScriptFunction **fn = script->member_functions.getptr(method);
+			if (fn) {
+				r_result = (*fn)->call(static_cast<GDScriptInstance *>(instance), p_values, p_count, ctx.error);
+				return;
+			}
+		}
+		if (method == SNAME("_init")) {
+			return;
+		}
+		MethodBind *bind = script->native.is_valid() ? ClassDB::get_method(script->native->get_name(), method) : nullptr;
+		if (bind && owner) {
+			r_result = bind->call(owner, p_values, p_count, ctx.error);
+		} else {
+			ctx.valid = false;
+		}
+	});
+}
+
+bool Frame::lambda(Slot p_dst, uint32_t p_index, Args p_captures, bool p_self) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	if (p_index >= uint32_t(ctx.function->_lambdas_count)) {
+		return false;
+	}
+	GDScriptFunction *fn = ctx.function->_lambdas_ptr[p_index];
+	GDScript *script = ctx.function->get_script();
+	const GDScript::LambdaInfo *info = script->lambda_info.getptr(fn);
+	if (!info || info->use_self != p_self || uint32_t(info->capture_count) != p_captures.size()) {
+		return false;
+	}
+	Vector<Variant> captures;
+	captures.resize(p_captures.size());
+	int index = 0;
+	for (Slot slot : p_captures) {
+		captures.write[index++] = ctx.slot(slot);
+	}
+	if (p_self) {
+		Object *owner = ctx.stack[0].get_validated_object();
+		if (!owner) {
+			return false;
+		}
+		if (owner->is_ref_counted()) {
+			ctx.target(p_dst) = Callable(memnew(GDScriptLambdaSelfCallable(Ref<RefCounted>(static_cast<RefCounted *>(owner)), fn, std::move(captures))));
+		} else {
+			ctx.target(p_dst) = Callable(memnew(GDScriptLambdaSelfCallable(owner, fn, std::move(captures))));
+		}
+	} else {
+		ctx.target(p_dst) = Callable(memnew(GDScriptLambdaCallable(Ref<GDScript>(script), fn, std::move(captures))));
+	}
+	return ctx.valid;
+}
+
+bool Frame::range(Slot p_value, Slot p_from, Slot p_to, Slot p_step, bool p_first, bool &r_more) {
+	int64_t i, end, step;
+	if (!read_int(p_from, i) || !read_int(p_to, end) || !read_int(p_step, step)) {
+		return false;
+	}
+	if (!p_first && __builtin_add_overflow(i, step, &i)) {
+		r_more = false;
+		return true;
+	}
+	r_more = step > 0 ? i < end : (step < 0 && i > end);
+	return !r_more || (assign_int(p_from, i) && assign_int(p_value, i));
+}
+
 bool Frame::array(Slot p_dst, uint32_t p_type, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	Array result;
 	if (p_type) {
-		result.set_typed(p_type, StringName(), Variant());
+		const GDScriptDataType type = ctx.type(p_type);
+		result.set_typed(type.builtin_type, type.native_type, type.script_type ? Variant(type.script_type) : Variant());
 	}
 	for (Slot slot : p_args) {
 		result.push_back(ctx.slot(slot));
@@ -292,7 +533,10 @@ bool Frame::dictionary(Slot p_dst, uint32_t p_key, uint32_t p_value, Args p_args
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	Dictionary result;
 	if (p_key || p_value) {
-		result.set_typed(p_key, StringName(), Variant(), p_value, StringName(), Variant());
+		const GDScriptDataType key = ctx.type(p_key);
+		const GDScriptDataType value = ctx.type(p_value);
+		result.set_typed(key.builtin_type, key.native_type, key.script_type ? Variant(key.script_type) : Variant(),
+				value.builtin_type, value.native_type, value.script_type ? Variant(value.script_type) : Variant());
 	}
 	if (p_args.size() % 2) {
 		return false;
@@ -318,6 +562,12 @@ bool Frame::iterate(Slot p_value, Slot p_container, Slot p_counter, bool p_first
 
 bool Frame::finish(Slot p_value, int32_t p_convert) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	if (p_convert == Variant::OBJECT || p_convert == Variant::ARRAY || p_convert == Variant::DICTIONARY) {
+		if (!ctx.function->return_type.is_type(ctx.slot(p_value))) {
+			return false;
+		}
+		p_convert = -1;
+	}
 	return ctx.convert(ctx.result, ctx.slot(p_value), p_convert);
 }
 } // namespace GDScriptNative

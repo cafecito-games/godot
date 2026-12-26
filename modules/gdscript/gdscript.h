@@ -85,6 +85,7 @@ class GDScript : public Script {
 	};
 
 	friend class GDScriptInstance;
+	friend class GDScriptNative::Frame;
 	friend class GDScriptFunction;
 	friend class GDScriptAnalyzer;
 	friend class GDScriptCompiler;

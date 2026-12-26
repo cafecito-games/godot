@@ -1234,6 +1234,87 @@ class GDScriptBytecodeLoader::LoadContext {
 		return read_property_info(r_info.property_info);
 	}
 
+	Error read_lambdas(GDScriptFunction *function, GDScript *p_owning_script, uint32_t p_lambda_depth, const String &p_enclosing_function_name, const String &p_lambda_ordinal_path) {
+		// Nested lambdas.
+		uint32_t lambda_count = 0;
+		Error error = reader.read_u32(lambda_count);
+		if (error == OK) {
+			error = reader.check_wire_count(lambda_count, 5, sizeof(GDScriptFunction *), "FunctionRecord.lambdas");
+		}
+		if (error != OK) {
+			return error;
+		}
+		if (lambda_count > 0) {
+			const String enclosing_name = p_enclosing_function_name.is_empty() ? String(function->name) : p_enclosing_function_name;
+			for (uint32_t index = 0; index < lambda_count; index++) {
+				int32_t capture_count = 0;
+				bool use_self = false;
+				error = reader.read_i32(capture_count);
+				if (error == OK) {
+					error = reader.read_bool(use_self);
+				}
+				if (error != OK || capture_count < 0) {
+					return error != OK ? error : reader.fail(ERR_INVALID_DATA, vformat("Negative lambda capture_count %d.", capture_count));
+				}
+				const String child_ordinal_path = p_lambda_ordinal_path.is_empty() ? itos(static_cast<int64_t>(index)) : (p_lambda_ordinal_path + "." + itos(static_cast<int64_t>(index)));
+				GDScriptFunction *lambda_function = nullptr;
+				error = read_function_record(p_owning_script, p_lambda_depth + 1, enclosing_name, child_ordinal_path, lambda_function);
+				if (error != OK) {
+					return error;
+				}
+				function->lambdas.push_back(lambda_function);
+				p_owning_script->lambda_info.insert(lambda_function, GDScript::LambdaInfo{ capture_count, use_self });
+			}
+			function->_lambdas_count = function->lambdas.size();
+			function->_lambdas_ptr = function->lambdas.ptrw();
+		}
+
+		return OK;
+	}
+
+	Error bind_literals(GDScriptFunction *p_fn) {
+		const GDScriptNative::Binding &binding = *p_fn->native_entry;
+		if (binding.literal_bytes) {
+			Vector<uint8_t> buffer;
+			buffer.resize(binding.literal_bytes);
+			memcpy(buffer.ptrw(), binding.literals, binding.literal_bytes);
+			String message;
+			LoadContext data(buffer, resolver, &message);
+			data.local_classes = local_classes;
+			if (data.read_string_table_section() != OK ||
+					data.reader.check_wire_count(binding.constant_count, 1, sizeof(Variant), "native constants") != OK) {
+				return reader.fail(ERR_INVALID_DATA, "Invalid native literal table: " + message);
+			}
+			p_fn->constants.resize(binding.constant_count);
+			for (uint32_t i = 0; i < binding.constant_count; i++) {
+				if (data.read_tagged_variant(p_fn->constants.write[i], 0) != OK) {
+					return reader.fail(ERR_INVALID_DATA, "Invalid native constant: " + message);
+				}
+			}
+			if (data.reader.check_wire_count(binding.type_count, 1, sizeof(GDScriptDataType), "native types") != OK) {
+				return reader.fail(ERR_INVALID_DATA, message);
+			}
+			p_fn->native_types.resize(binding.type_count);
+			for (uint32_t i = 0; i < binding.type_count; i++) {
+				if (data.read_data_type(p_fn->native_types.write[i], 0, false) != OK) {
+					return reader.fail(ERR_INVALID_DATA, "Invalid native type: " + message);
+				}
+			}
+			if (data.reader.remaining()) {
+				return reader.fail(ERR_INVALID_DATA, "Trailing native literal data.");
+			}
+			p_fn->_constant_count = p_fn->constants.size();
+			p_fn->_constants_ptr = p_fn->constants.ptrw();
+		}
+		p_fn->global_names.resize(binding.name_count);
+		for (uint32_t i = 0; i < binding.name_count; i++) {
+			p_fn->global_names.write[i] = StringName(String::utf8(binding.names[i]));
+		}
+		p_fn->_global_names_count = p_fn->global_names.size();
+		p_fn->_global_names_ptr = p_fn->global_names.ptr();
+		return OK;
+	}
+
 	Error read_function_record(
 			GDScript *p_owning_script,
 			uint32_t p_lambda_depth,
@@ -1363,9 +1444,13 @@ class GDScriptBytecodeLoader::LoadContext {
 			}
 		}
 		Dictionary record;
-		if (inspection && p_lambda_depth == 0) {
+		String member;
+		if (inspection || native) {
 			const String owner = p_owning_script->fully_qualified_name.trim_prefix(local_classes[0]->fully_qualified_name).trim_prefix("::").replace("::", ".");
-			record["member"] = (owner.is_empty() ? String() : owner + ".") + String(function->name);
+			member = (owner.is_empty() ? String() : owner + ".") + (p_lambda_depth ? p_enclosing_function_name + "@lambda" + p_lambda_ordinal_path.replace(".", "@lambda") : String(function->name));
+		}
+		if (inspection) {
+			record["member"] = member;
 			record["kind"] = native ? "native" : "bytecode";
 			record["words"] = 0;
 			record["constants"] = 0;
@@ -1377,11 +1462,12 @@ class GDScriptBytecodeLoader::LoadContext {
 			String build;
 			String id;
 			String signature;
-			if (p_lambda_depth || function->name != function->method_info.name || function->method_info.default_arguments.size() > argument_count ||
-					vararg_index != -1 || instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count ||
+			const bool static_init = function->name == SNAME("@static_initializer") && function->method_info.name == StringName();
+			if ((!static_init && function->name != function->method_info.name) || function->method_info.default_arguments.size() > argument_count ||
+					instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count + (vararg_index != -1 ? 1 : 0) ||
 					reader.read_utf8_string(build, false) != OK || reader.read_utf8_string(id, false) != OK || reader.read_utf8_string(signature, false) != OK ||
 					build.length() != 64 || id.length() != 64 || !build.is_valid_hex_number(false) || !id.is_valid_hex_number(false) ||
-					native_ids.has(id) || signature != GDScriptAOT::signature(function, local_classes[0]->get_path()) || function->_static != bool(function->method_info.flags & METHOD_FLAG_STATIC)) {
+					native_ids.has(id) || signature != GDScriptAOT::signature(function, local_classes[0]->get_path() + "::" + member) || function->_static != (static_init || bool(function->method_info.flags & METHOD_FLAG_STATIC))) {
 				return reader.fail(ERR_INVALID_DATA, "Malformed or mismatched native function record.");
 			}
 			native_ids.insert(id);
@@ -1399,6 +1485,14 @@ class GDScriptBytecodeLoader::LoadContext {
 					return reader.fail(ERR_INVALID_DATA, "No compatible native registration.");
 				}
 				function->_stack_size = function->native_entry->slots;
+				error = bind_literals(function);
+				if (error != OK) {
+					return error;
+				}
+			}
+			error = read_lambdas(function, p_owning_script, p_lambda_depth, p_enclosing_function_name, p_lambda_ordinal_path);
+			if (error != OK) {
+				return error;
 			}
 			function->prepare_vm_frame_metadata();
 			r_function = function_guard.release();
@@ -1987,41 +2081,11 @@ class GDScriptBytecodeLoader::LoadContext {
 		function->profile.signature = StringName(profile_signature);
 #endif
 
-		// Nested lambdas.
-		uint32_t lambda_count = 0;
-		error = reader.read_u32(lambda_count);
-		if (error == OK) {
-			error = reader.check_wire_count(lambda_count, 5, sizeof(GDScriptFunction *), "FunctionRecord.lambdas");
-		}
+		error = read_lambdas(function, p_owning_script, p_lambda_depth, p_enclosing_function_name, p_lambda_ordinal_path);
 		if (error != OK) {
 			return error;
 		}
-		if (lambda_count > 0) {
-			const String enclosing_name = p_enclosing_function_name.is_empty() ? String(function->name) : p_enclosing_function_name;
-			for (uint32_t index = 0; index < lambda_count; index++) {
-				int32_t capture_count = 0;
-				bool use_self = false;
-				error = reader.read_i32(capture_count);
-				if (error == OK) {
-					error = reader.read_bool(use_self);
-				}
-				if (error != OK || capture_count < 0) {
-					return error != OK ? error : reader.fail(ERR_INVALID_DATA, vformat("Negative lambda capture_count %d.", capture_count));
-				}
-				const String child_ordinal_path = p_lambda_ordinal_path.is_empty() ? itos(static_cast<int64_t>(index)) : (p_lambda_ordinal_path + "." + itos(static_cast<int64_t>(index)));
-				GDScriptFunction *lambda_function = nullptr;
-				error = read_function_record(p_owning_script, p_lambda_depth + 1, enclosing_name, child_ordinal_path, lambda_function);
-				if (error != OK) {
-					return error;
-				}
-				function->lambdas.push_back(lambda_function);
-				p_owning_script->lambda_info.insert(lambda_function, GDScript::LambdaInfo{ capture_count, use_self });
-			}
-			function->_lambdas_count = function->lambdas.size();
-			function->_lambdas_ptr = function->lambdas.ptrw();
-		}
-
-		if (inspection && p_lambda_depth == 0) {
+		if (inspection) {
 			record["words"] = function->code.size();
 			record["constants"] = function->constants.size();
 			record["names"] = function->global_names.size();

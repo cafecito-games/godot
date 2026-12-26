@@ -2641,8 +2641,8 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 	r_error = OK;
 	CodeGen codegen;
 #ifdef TOOLS_ENABLED
-	if (p_func && !p_for_lambda && GDScriptCache::has_active_export_session() && GDScriptAOTExport::capture(p_script->get_root_script()->get_script_path())) {
-		codegen.generator = GDScriptAOTExport::generator(p_func->start_line, p_func->end_line);
+	if (GDScriptCache::has_active_export_session() && GDScriptAOTExport::capture(p_script->get_root_script()->get_script_path())) {
+		codegen.generator = GDScriptAOTExport::generator(p_func ? p_func->start_line : MAX(1, p_class->start_line), p_func ? p_func->end_line : MAX(1, p_class->end_line));
 	} else
 #endif
 	{
@@ -2892,7 +2892,14 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 GDScriptFunction *GDScriptCompiler::_make_static_initializer(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class) {
 	r_error = OK;
 	CodeGen codegen;
-	codegen.generator = memnew(GDScriptByteCodeGenerator);
+#ifdef TOOLS_ENABLED
+	if (GDScriptCache::has_active_export_session() && GDScriptAOTExport::capture(p_script->get_root_script()->get_script_path())) {
+		codegen.generator = GDScriptAOTExport::generator(MAX(1, p_class->start_line), MAX(1, p_class->end_line));
+	} else
+#endif
+	{
+		codegen.generator = memnew(GDScriptByteCodeGenerator);
+	}
 
 	codegen.class_node = p_class;
 	codegen.script = p_script;

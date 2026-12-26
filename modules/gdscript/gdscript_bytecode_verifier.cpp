@@ -420,11 +420,18 @@ Error GDScriptBytecodeVerifier::verify_function(
 		return Impl::fail_verify(r_error_message, vformat("Function \"%s\" optional_arg_count %d out of range [0, %d].", String(p_function->name), p_function->_default_arg_count, p_function->_argument_count));
 	}
 	if (p_function->native_entry) {
-		if (has_vararg || p_lambda_depth || !p_function->code.is_empty() || p_function->_code_ptr || p_function->_code_size ||
+		if (!p_function->code.is_empty() || p_function->_code_ptr || p_function->_code_size ||
 				!p_function->temporary_slots.is_empty() || !p_function->default_arguments.is_empty() || p_function->_default_arg_ptr ||
-				!p_function->constants.is_empty() || !p_function->global_names.is_empty() || !p_function->lambdas.is_empty() ||
+				uint32_t(p_function->constants.size()) != p_function->native_entry->constant_count ||
+				uint32_t(p_function->global_names.size()) != p_function->native_entry->name_count ||
+				uint32_t(p_function->native_types.size()) != p_function->native_entry->type_count ||
 				p_function->method_info.default_arguments.size() != p_function->_default_arg_count) {
 			return Impl::fail_verify(r_error_message, "Invalid mixed native and bytecode record.");
+		}
+		for (GDScriptFunction *lambda : p_function->lambdas) {
+			if (!lambda || !p_owning_script->lambda_info.has(lambda) || verify_function(lambda, p_owning_script, p_global_store_offsets, p_lambda_depth + 1, r_error_message) != OK) {
+				return Impl::fail_verify(r_error_message, "Invalid nested function in native record.");
+			}
 		}
 		return OK;
 	}

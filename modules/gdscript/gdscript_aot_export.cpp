@@ -33,6 +33,7 @@
 #include "gdscript_aot.h"
 #include "gdscript_byte_codegen.h"
 #include "gdscript_bytecode_abi.gen.h"
+#include "gdscript_bytecode_export.h"
 #include "gdscript_bytecode_loader.h"
 
 #include "core/extension/cafecito_extensions.h"
@@ -57,6 +58,8 @@ struct AOTPlan {
 	Array paths;
 	HashMap<const GDScriptFunction *, Dictionary> captures;
 	HashMap<const GDScriptFunction *, Dictionary> bindings;
+	HashMap<const GDScriptFunction *, Vector<GDScriptDataType>> types;
+	HashSet<const GDScript *> mixed;
 };
 AOTPlan *plan = nullptr;
 
@@ -66,18 +69,27 @@ class ExportGenerator : public GDScriptByteCodeGenerator {
 	int last;
 	int line;
 	Array operations;
+	Vector<GDScriptDataType> types;
 
 	void record(const String &p_name, const Array &p_operands) {
 		operations.push_back(make_operands(p_name, line, p_operands));
 	}
 
-	static Array operand(const GDScriptDataType &p_type) {
-		return make_operands(int(p_type.kind), int(p_type.builtin_type));
+	Array operand(const GDScriptDataType &p_type) {
+		Array type = make_operands(int(p_type.kind), int(p_type.builtin_type));
+		if (p_type.kind > GDScriptDataType::BUILTIN || p_type.has_container_element_types()) {
+			type.push_back(types.size());
+			types.push_back(p_type);
+		}
+		return type;
 	}
-	static Array operand(const Address &p_value) {
+	Array destination(const Address &p_value) {
 		return make_operands(int(p_value.mode), int(p_value.address), operand(p_value.type));
 	}
-	static Array operand(const Vector<Address> &p_values) {
+	Array operand(const Address &p_value) {
+		return make_operands(int(p_value.mode), int(p_value.address), make_operands(int(p_value.type.kind), int(p_value.type.builtin_type)));
+	}
+	Array operand(const Vector<Address> &p_values) {
 		Array result;
 		for (const Address &item : p_values) {
 			result.push_back(operand(item));
@@ -85,7 +97,7 @@ class ExportGenerator : public GDScriptByteCodeGenerator {
 		return result;
 	}
 	static String operand(const StringName &p_value) { return p_value; }
-	static String operand(MethodBind *p_method) { return p_method->get_name(); }
+	static String operand(MethodBind *p_method) { return String(p_method->get_instance_class()) + "::" + String(p_method->get_name()); }
 	static String operand(GDScriptFunction *) { return "lambda"; }
 	static int operand(int p_number) { return p_number; }
 
@@ -110,66 +122,75 @@ public:
 		data["temp_base"] = function->get_max_stack_size() - temporary_count();
 		data["slots"] = function->get_max_stack_size() - temporary_count() + captured_temporaries;
 		plan->captures.insert(function, data);
+		plan->types.insert(function, types);
 		return function;
 	}
 };
 
+Error collect_function(const GDScriptFunction *fn, const String &key) {
+	ERR_FAIL_COND_V_MSG(!plan->captures.has(fn) || plan->inventory.has(key), ERR_INVALID_DATA, "Missing or ambiguous compiler capture: " + key);
+	Dictionary data = plan->captures[fn];
+	const MethodInfo method = fn->get_method_info();
+	data["static"] = fn->is_static();
+	data["args"] = fn->get_argument_count();
+	data["vararg"] = fn->is_vararg();
+	data["defaults"] = method.default_arguments.size();
+	data["return"] = int(method.return_val.type);
+	data["signature"] = GDScriptAOT::signature(fn, key);
+	if (method.flags & METHOD_FLAG_VIRTUAL_REQUIRED) {
+		data["unsupported"] = "abstract";
+	}
+
+	// Keep the same typed, read-only and reference semantics as compiled scripts.
+	// The executable owns the literals. No code stream or fixups enter this blob.
+	Vector<uint8_t> literals;
+	const Vector<GDScriptDataType> &types = plan->types[fn];
+	Error err = GDScriptBytecodeExporter::native_literals(fn, types, literals);
+	ERR_FAIL_COND_V_MSG(err != OK, err, "Cannot encode native literals: " + key);
+	data["literals"] = String::hex_encode_buffer(literals.ptr(), literals.size());
+	data["type_count"] = types.size();
+	data["constant_count"] = fn->get_constant_count();
+	Dictionary integers;
+	for (int i = 0; i < fn->get_constant_count(); i++) {
+		const Variant value = fn->get_constant(i);
+		if (value.get_type() == Variant::INT) {
+			integers[itos(i)] = itos(int64_t(value));
+		}
+	}
+	data["integers"] = integers;
+	data["id"] = (key + "\n" + JSON::stringify(data, "", true)).sha256_text();
+	plan->inventory[key] = data;
+	const Dictionary entries = plan->selection.get("entries", Dictionary());
+	if (entries.has(key)) {
+		Dictionary binding = entries[key];
+		ERR_FAIL_COND_V_MSG(binding.get("id", "") != data["id"] || binding.get("signature", "") != data["signature"] || data.has("unsupported"), ERR_INVALID_DATA, "Stale native selection: " + key);
+		binding["build"] = plan->selection["build"];
+		plan->bindings.insert(fn, binding);
+		plan->mixed.insert(fn->get_script()->get_root_script());
+	}
+	int index = 0;
+	for (const GDScriptFunction *lambda : fn->get_lambdas()) {
+		err = collect_function(lambda, key + "@lambda" + itos(index++));
+		if (err != OK) {
+			return err;
+		}
+	}
+	return OK;
+}
+
 Error collect_inventory(const Ref<GDScript> &p_script, const String &p_prefix) {
 	for (const KeyValue<StringName, GDScriptFunction *> &member : p_script->get_member_functions()) {
-		GDScriptFunction *fn = member.value;
-		String key = p_prefix + member.key;
-		ERR_FAIL_COND_V_MSG(!plan->captures.has(fn) || plan->inventory.has(key), ERR_INVALID_DATA, "Missing or ambiguous compiler capture: " + key);
-		Dictionary data = plan->captures[fn];
-		const MethodInfo method = fn->get_method_info();
-		data["static"] = fn->is_static();
-		data["args"] = fn->get_argument_count();
-		data["defaults"] = method.default_arguments.size();
-		data["return"] = int(method.return_val.type);
-		data["signature"] = GDScriptAOT::signature(fn, p_prefix.get_slice("::", 0));
-		if (fn->is_vararg()) {
-			data["unsupported"] = "varargs";
-		} else if (method.flags & METHOD_FLAG_VIRTUAL_REQUIRED) {
-			data["unsupported"] = "abstract";
+		Error err = collect_function(member.value, p_prefix + member.key);
+		if (err != OK) {
+			return err;
 		}
-
-		Array constants;
-		for (int i = 0; i < fn->get_constant_count(); i++) {
-			Variant constant = fn->get_constant(i);
-			// Builtin typed containers have a null script type operand.
-			if (constant.get_type() == Variant::OBJECT && constant.get_validated_object() == nullptr) {
-				constant = Variant();
+	}
+	for (const GDScriptFunction *fn : { p_script->get_implicit_initializer(), p_script->get_implicit_ready(), p_script->get_static_initializer() }) {
+		if (fn) {
+			Error err = collect_function(fn, p_prefix + fn->get_name());
+			if (err != OK) {
+				return err;
 			}
-			if (constant.get_type() == Variant::OBJECT) {
-				GDScript *local = Object::cast_to<GDScript>(constant.get_validated_object());
-				if (!local || local->get_root_script() != p_script->get_root_script()) {
-					data["unsupported"] = "external object constant";
-					constants.push_back(make_operands("unsupported", ""));
-				} else {
-					String nested = local->get_fully_qualified_name().trim_prefix(local->get_root_script()->get_fully_qualified_name());
-					constants.push_back(make_operands("class", nested));
-				}
-			} else {
-				int size = 0;
-				if (encode_variant(constant, nullptr, size) != OK) {
-					data["unsupported"] = "nonportable literal";
-					constants.push_back(make_operands("unsupported", ""));
-					continue;
-				}
-				Vector<uint8_t> encoded;
-				encoded.resize(size);
-				ERR_FAIL_COND_V(encode_variant(constant, encoded.ptrw(), size) != OK, ERR_INVALID_DATA);
-				constants.push_back(make_operands("literal", String::hex_encode_buffer(encoded.ptr(), size)));
-			}
-		}
-		data["constants"] = constants;
-		data["id"] = (key + "\n" + JSON::stringify(data, "", true)).sha256_text();
-		plan->inventory[key] = data;
-		const Dictionary entries = plan->selection.get("entries", Dictionary());
-		if (entries.has(key)) {
-			Dictionary binding = entries[key];
-			ERR_FAIL_COND_V_MSG(binding.get("id", "") != data["id"] || binding.get("signature", "") != data["signature"] || data.has("unsupported"), ERR_INVALID_DATA, "Stale native selection: " + key);
-			binding["build"] = plan->selection["build"];
-			plan->bindings.insert(fn, binding);
 		}
 	}
 	for (const KeyValue<StringName, Ref<GDScript>> &nested : p_script->get_subclasses()) {
@@ -197,7 +218,7 @@ Error GDScriptAOTExport::begin(const String &p_preset, const HashSet<String> &p_
 		features.push_back(feature);
 	}
 	features.sort();
-	plan->context["version"] = 1;
+	plan->context["version"] = 2;
 	plan->context["abi"] = int(GDScriptNative::ABI);
 	plan->context["engine"] = String(GODOT_VERSION_HASH);
 	plan->context["bytecode"] = String::hex_encode_buffer(GDSCRIPT_BYTECODE_ABI_ID, 16);
@@ -238,6 +259,10 @@ GDScriptCodeGenerator *GDScriptAOTExport::generator(int p_line, int p_end) {
 
 Error GDScriptAOTExport::inventory(const String &p_path, const Ref<GDScript> &p_script) {
 	return capture(p_path) ? collect_inventory(p_script, p_path + "::") : OK;
+}
+
+bool GDScriptAOTExport::mixed(const GDScript *p_root) {
+	return plan && plan->mixed.has(p_root);
 }
 
 Dictionary GDScriptAOTExport::selected(const GDScriptFunction *p_function) {

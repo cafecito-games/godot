@@ -36,11 +36,12 @@
 // This is an in-process interface between matching engine and kit builds.
 // Slots are borrowed for the current call. The engine owns every Variant.
 namespace GDScriptNative {
-inline constexpr uint32_t ABI = 1;
-inline constexpr uint32_t FORMAT = 0x10001;
+inline constexpr uint32_t ABI = 2;
+inline constexpr uint32_t FORMAT = 0x10002;
 using Slot = uint32_t;
 using Args = std::initializer_list<Slot>;
 inline constexpr Slot MEMBER = 0x80000000u;
+inline constexpr Slot CONSTANT = 0x40000000u;
 inline constexpr Slot NIL = 2;
 
 class Frame {
@@ -48,8 +49,19 @@ class Frame {
 
 public:
 	explicit Frame(void *p_state) : state(p_state) {}
-	bool literal(Slot p_dst, const uint8_t *p_data, uint32_t p_size);
-	bool local_class(Slot p_dst, const char *p_name);
+	bool read_int(Slot p_slot, int64_t &r_value) const;
+	bool finish_int(int64_t p_value);
+	bool exact_class() const;
+	bool assign_int(Slot p_slot, int64_t p_value);
+	bool range(Slot p_value, Slot p_from, Slot p_to, Slot p_step, bool p_first, bool &r_more);
+	bool cast(Slot p_dst, Slot p_src, uint32_t p_type);
+	bool script_utility(Slot p_dst, uint32_t p_name, Args p_args);
+	bool native_static(Slot p_dst, uint32_t p_class, uint32_t p_name, Args p_args);
+	bool builtin_static(Slot p_dst, uint32_t p_type, uint32_t p_name, Args p_args);
+	bool member(Slot p_value, uint32_t p_name, bool p_set);
+	bool script_static(Slot p_value, Slot p_class, uint32_t p_index, bool p_set);
+	bool super_call(Slot p_dst, uint32_t p_method, Args p_args);
+	bool lambda(Slot p_dst, uint32_t p_index, Args p_captures, bool p_self);
 	bool assign(Slot p_dst, Slot p_src, int32_t p_convert = -1);
 	bool boolean(Slot p_dst, bool p_value);
 	bool truth(Slot p_src) const;
@@ -58,10 +70,10 @@ public:
 	bool evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right = NIL);
 	bool get(Slot p_dst, Slot p_base, Slot p_index);
 	bool set(Slot p_base, Slot p_index, Slot p_value);
-	bool get_named(Slot p_dst, Slot p_base, const char *p_name);
-	bool set_named(Slot p_base, const char *p_name, Slot p_src);
-	bool call(Slot p_dst, Slot p_base, const char *p_method, Args p_args);
-	bool utility(Slot p_dst, const char *p_name, Args p_args);
+	bool get_named(Slot p_dst, Slot p_base, uint32_t p_name);
+	bool set_named(Slot p_base, uint32_t p_name, Slot p_src);
+	bool call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args);
+	bool utility(Slot p_dst, uint32_t p_name, Args p_args);
 	bool construct(Slot p_dst, uint32_t p_type, Args p_args);
 	bool array(Slot p_dst, uint32_t p_type, Args p_args);
 	bool dictionary(Slot p_dst, uint32_t p_key, uint32_t p_value, Args p_args);
@@ -75,6 +87,12 @@ struct Binding {
 	const char *signature;
 	uint32_t slots;
 	Entry entry;
+	const char *literals = nullptr;
+	uint32_t literal_bytes = 0;
+	uint32_t constant_count = 0;
+	uint32_t type_count = 0;
+	const char *const *names = nullptr;
+	uint32_t name_count = 0;
 };
 struct Registry {
 	uint32_t abi;
