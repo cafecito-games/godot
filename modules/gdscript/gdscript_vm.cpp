@@ -1401,6 +1401,22 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	} \
 	ip += 1; // Offset to skip instruction argcount.
 
+// Decode the receiver and result addresses directly for calls ending in
+// these two slots. Only actual parameters need the argument pointer buffer.
+#define LOAD_CALL_ARGS \
+	const int instr_arg_count = code_ptr[ip + 1]; \
+	CHECK_SPACE(4 + instr_arg_count); \
+	GD_ERR_BREAK(instr_arg_count < 2); \
+	const int argc = instr_arg_count - 2; \
+	GET_VARIANT_PTR(base, argc + 1); \
+	GET_VARIANT_PTR(ret_slot, argc + 2); \
+	for (int i = 0; i < argc; ++i) { \
+		GET_VARIANT_PTR(arg, i + 1); \
+		instruction_args[i] = arg; \
+	} \
+	ip += 1 + instr_arg_count; \
+	GD_ERR_BREAK(argc != code_ptr[ip + 1]);
+
 #define GET_INSTRUCTION_ARG(m_v, m_idx) \
 	Variant *m_v = instruction_args[m_idx]
 
@@ -3374,22 +3390,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 #ifdef DEBUG_ENABLED
 				bool call_async = (code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
-				// Both call forms end their address list with a receiver and
-				// result slot. Decode them directly, leaving the argument buffer
-				// for actual parameters only.
-				const int instr_arg_count = code_ptr[ip + 1];
-				CHECK_SPACE(4 + instr_arg_count);
-				GD_ERR_BREAK(instr_arg_count < 2);
-				const int argc = instr_arg_count - 2;
-				GET_VARIANT_PTR(base, argc + 1);
-				GET_VARIANT_PTR(ret_slot, argc + 2);
-				for (int i = 0; i < argc; ++i) {
-					GET_VARIANT_PTR(arg, i + 1);
-					instruction_args[i] = arg;
-				}
-				ip += 1 + instr_arg_count;
-				GD_ERR_BREAK(argc != code_ptr[ip + 1]);
-
+				LOAD_CALL_ARGS
 				int methodname_idx = code_ptr[ip + 2];
 				GD_ERR_BREAK(methodname_idx < 0 || methodname_idx >= func->_global_names_count);
 				const StringName *methodname = &func->_global_names_ptr[methodname_idx];
@@ -3663,19 +3664,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			OPCODE(OPCODE_CALL_METHOD_BIND)
 			OPCODE(OPCODE_CALL_METHOD_BIND_RET) {
 				bool call_ret = (code_ptr[ip]) == OPCODE_CALL_METHOD_BIND_RET;
-				LOAD_INSTRUCTION_ARGS
-				CHECK_SPACE(3 + instr_arg_count);
-
-				ip += instr_arg_count;
-
-				int argc = code_ptr[ip + 1];
-				GD_ERR_BREAK(argc < 0);
+				LOAD_CALL_ARGS
 				GD_ERR_BREAK(code_ptr[ip + 2] < 0 || code_ptr[ip + 2] >= func->_methods_count);
 				MethodBind *method = func->_methods_ptr[code_ptr[ip + 2]];
 
 				GodotProfileZoneScriptSystemCall(method, func->source, func->name, method->get_name(), line);
-
-				GET_INSTRUCTION_ARG(base, argc);
 
 #ifdef DEBUG_ENABLED
 				bool freed = false;
@@ -3688,7 +3681,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					OPCODE_BREAK;
 				}
 #else
-				Object *base_obj = base->operator Object *();
+				Object *base_obj = base->get_type() == Variant::OBJECT && base->is_ref_counted() ? *VariantInternal::get_object(base) : base->operator Object *();
 #endif
 				Variant **argptrs = instruction_args;
 
@@ -3701,9 +3694,9 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				Callable::CallError err;
 				if (call_ret) {
-					GET_INSTRUCTION_ARG(ret, argc + 1);
+					Variant *ret = ret_slot;
 					bool handled_new = false;
-					if (unlikely(method == GDScript::get_new_method_bind() && base_obj->is_class_ptr(GDScript::get_class_ptr_static()))
+					if (unlikely(method == GDScript::get_new_method_bind() && base_obj && base_obj->is_class_ptr(GDScript::get_class_ptr_static()))
 #ifdef DEBUG_ENABLED
 							&& !GDScriptLanguage::get_singleton()->profiling
 #endif
