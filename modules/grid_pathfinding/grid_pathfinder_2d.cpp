@@ -150,6 +150,8 @@ void GridPathfinder2D::_rebuild_cost_tables() {
 		solid_table[solid_codes[i]] = true;
 	}
 	min_step_cost_dirty = true;
+	// Which codes mean impassable decides which cells are connected.
+	_invalidate_components();
 }
 
 void GridPathfinder2D::_rebuild_barrier_remap() {
@@ -173,6 +175,7 @@ void GridPathfinder2D::_rebuild_histogram() {
 		code_histogram[cost_codes[i]]++;
 	}
 	min_step_cost_dirty = true;
+	_invalidate_components();
 }
 
 double GridPathfinder2D::_resolve_min_step_cost() const {
@@ -323,7 +326,7 @@ void GridPathfinder2D::set_blocked_sides(const PackedByteArray &p_masks) {
 			vformat("Expected %d barrier masks for the region %s, got %d.", cells, region, p_masks.size()));
 	const uint8_t *source = p_masks.ptr();
 	for (int64_t i = 0; i < cells; i++) {
-		barrier_masks[i] = barrier_remap[source[i]];
+		_write_barrier_mask(i, barrier_remap[source[i]]);
 	}
 }
 
@@ -348,14 +351,14 @@ void GridPathfinder2D::update_blocked_sides(const Rect2i &p_window, const Packed
 		const int32_t row_base = (origin_y + y) * region.size.x + origin_x;
 		const int32_t source_base = y * p_window.size.x;
 		for (int32_t x = 0; x < p_window.size.x; x++) {
-			barrier_masks[row_base + x] = barrier_remap[source[source_base + x]];
+			_write_barrier_mask(row_base + x, barrier_remap[source[source_base + x]]);
 		}
 	}
 }
 
 void GridPathfinder2D::set_point_blocked_sides(const Vector2i &p_point, BitField<SideBarrier> p_sides) {
 	ERR_FAIL_COND_MSG(!is_in_bounds(p_point), vformat("The point %s is out of the region %s.", p_point, region));
-	barrier_masks[_to_flat_index(p_point)] = uint8_t(p_sides.operator int64_t() & 0xF);
+	_write_barrier_mask(_to_flat_index(p_point), uint8_t(p_sides.operator int64_t() & 0xF));
 }
 
 BitField<GridPathfinder2D::SideBarrier> GridPathfinder2D::get_point_blocked_sides(const Vector2i &p_point) const {
@@ -700,6 +703,130 @@ void GridPathfinder2D::reset_statistics() {
 	total_budget_exceeded = 0;
 }
 
+// Reachability.
+
+// Labels every non-solid cell with its connected component over the same
+// crossing relation the search applies, and reports whether every component fit
+// inside `p_max_label`. On false the labels written so far are abandoned by the
+// caller, which retries in a wider element.
+template <typename Label>
+bool GridPathfinder2D::_flood_components(LocalVector<Label> &r_labels, int32_t p_max_label) const {
+	const int32_t width = region.size.x;
+	const int32_t cells = int32_t(r_labels.size());
+
+	component_frontier.clear();
+
+	// Claims a whole horizontal run the moment it is discovered, which keeps the
+	// frontier proportional to pending runs rather than to cells: an open floor
+	// is a handful of runs where it would otherwise be thousands of entries.
+	auto claim = [&](int32_t p_seed, Label p_label) {
+		const int32_t row_start = p_seed - p_seed % width;
+		const int32_t row_end = row_start + width;
+		int32_t left = p_seed;
+		int32_t right = p_seed;
+		while (left > row_start && !solid_table[cost_codes[left - 1]] &&
+				!_is_crossing_blocked(left, left - 1, SIDE_LEFT, SIDE_RIGHT)) {
+			left--;
+		}
+		while (right + 1 < row_end && !solid_table[cost_codes[right + 1]] &&
+				!_is_crossing_blocked(right, right + 1, SIDE_RIGHT, SIDE_LEFT)) {
+			right++;
+		}
+		for (int32_t i = left; i <= right; i++) {
+			r_labels[i] = p_label;
+		}
+		component_frontier.push_back({ left, right });
+	};
+
+	int32_t next_label = NO_COMPONENT;
+	for (int32_t start = 0; start < cells; start++) {
+		if (r_labels[start] != 0 || solid_table[cost_codes[start]]) {
+			continue;
+		}
+		if (next_label == p_max_label) {
+			return false; // Give up rather than wrap.
+		}
+		next_label++;
+		claim(start, Label(next_label));
+
+		while (!component_frontier.is_empty()) {
+			const ComponentRun run = component_frontier[component_frontier.size() - 1];
+			component_frontier.resize(component_frontier.size() - 1);
+			for (int32_t i = run.left; i <= run.right; i++) {
+				const int32_t above = i - width;
+				if (above >= 0 && r_labels[above] == 0 && !solid_table[cost_codes[above]] &&
+						!_is_crossing_blocked(i, above, SIDE_TOP, SIDE_BOTTOM)) {
+					claim(above, Label(next_label));
+				}
+				const int32_t below = i + width;
+				if (below < cells && r_labels[below] == 0 && !solid_table[cost_codes[below]] &&
+						!_is_crossing_blocked(i, below, SIDE_BOTTOM, SIDE_TOP)) {
+					claim(below, Label(next_label));
+				}
+			}
+		}
+	}
+	return true;
+}
+
+// Rebuilds the labeling when it is stale. A stale labeling is never served:
+// the rebuild happens on the first query after an edit that could have changed
+// it, at most once per such edit.
+void GridPathfinder2D::_ensure_components() const {
+	if (!components_stale) {
+		return;
+	}
+
+	const int64_t cells = int64_t(region.size.x) * int64_t(region.size.y);
+	if (cells == 0) {
+		narrow_components.reset();
+		wide_components.reset();
+		components_stale = false;
+		return;
+	}
+
+	// Keep whichever storage is already allocated across rebuilds.
+	narrow_components.resize_initialized(cells);
+	for (uint32_t i = 0; i < narrow_components.size(); i++) {
+		narrow_components[i] = 0;
+	}
+	if (_flood_components(narrow_components, MAX_NARROW_COMPONENT_LABEL)) {
+		wide_components.reset();
+		components_stale = false;
+		return;
+	}
+
+	// More components than 16 bits can name: redo it in 32.
+	narrow_components.reset();
+	wide_components.resize_initialized(cells);
+	for (uint32_t i = 0; i < wide_components.size(); i++) {
+		wide_components[i] = 0;
+	}
+	_flood_components(wide_components, MAX_COMPONENT_LABEL);
+	components_stale = false;
+
+	// The frontier is scratch, not state; its capacity is kept for next time.
+	component_frontier.clear();
+}
+
+int32_t GridPathfinder2D::get_point_component(const Vector2i &p_point) const {
+	if (!is_in_bounds(p_point)) {
+		return NO_COMPONENT;
+	}
+	_ensure_components();
+	return _component_at(_to_flat_index(p_point));
+}
+
+bool GridPathfinder2D::is_reachable(const Vector2i &p_from, const Vector2i &p_to) const {
+	const int32_t from = get_point_component(p_from);
+	if (from == NO_COMPONENT) {
+		// A cell in no component is reachable from nothing, itself included:
+		// there is no walk that starts there at all.
+		return false;
+	}
+	return from == get_point_component(p_to);
+}
+
 void GridPathfinder2D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_region", "region"), &GridPathfinder2D::set_region);
 	ClassDB::bind_method(D_METHOD("get_region"), &GridPathfinder2D::get_region);
@@ -735,6 +862,9 @@ void GridPathfinder2D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_node_budget"), &GridPathfinder2D::get_node_budget);
 	ClassDB::bind_method(D_METHOD("get_point_path", "from", "to"), &GridPathfinder2D::get_point_path);
 	ClassDB::bind_method(D_METHOD("get_point_path_avoiding", "from", "to", "blocked_cells"), &GridPathfinder2D::get_point_path_avoiding);
+
+	ClassDB::bind_method(D_METHOD("get_point_component", "point"), &GridPathfinder2D::get_point_component);
+	ClassDB::bind_method(D_METHOD("is_reachable", "from", "to"), &GridPathfinder2D::is_reachable);
 
 	ClassDB::bind_method(D_METHOD("get_last_search_outcome"), &GridPathfinder2D::get_last_search_outcome);
 	ClassDB::bind_method(D_METHOD("get_last_nodes_expanded"), &GridPathfinder2D::get_last_nodes_expanded);

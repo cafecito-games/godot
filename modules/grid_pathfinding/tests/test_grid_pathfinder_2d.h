@@ -810,4 +810,314 @@ TEST_CASE("[GridPathfinder2D] A windowed ingest does no whole-region work") {
 	CHECK(windowed_elapsed < whole_elapsed);
 }
 
+TEST_CASE("[GridPathfinder2D] Reachability agrees with the search on every parity case") {
+	// The components are built over solidity and barriers only, ignoring
+	// per-search blocking, so they are a superset relation: a pair the
+	// labeling calls disconnected can never be joined by a search, and a
+	// search that found a route proves the pair was connected. Both directions
+	// are checked against all 19 recorded cases.
+	const Variant parsed = JSON::parse_string(String::utf8(ASTAR_PARITY_FIXTURE_JSON));
+	REQUIRE(parsed.get_type() == Variant::DICTIONARY);
+	const Dictionary fixture = parsed;
+	const Array cases = fixture["cases"];
+	REQUIRE(cases.size() == 19);
+
+	for (int case_index = 0; case_index < cases.size(); case_index++) {
+		const Dictionary test_case = cases[case_index];
+		Ref<GridPathfinder2D> pathfinder = build_from_fixture_case(test_case);
+		const Vector2i from = point_from_array(test_case["start"]);
+		const Vector2i to = point_from_array(test_case["goal"]);
+
+		const bool reachable = pathfinder->is_reachable(from, to);
+		const PackedVector2Array route = pathfinder->get_point_path(from, to);
+		const bool found = pathfinder->get_last_search_outcome() == GridPathfinder2D::OUTCOME_FOUND;
+
+		if (found && from != to) {
+			CHECK_MESSAGE(reachable, vformat("case %d (%s): the search routed between a pair the labeling calls disconnected", case_index, String(test_case["name"])));
+		}
+		if (!reachable && from != to) {
+			CHECK_MESSAGE(!found, vformat("case %d (%s): the labeling calls the pair disconnected yet the search found a route", case_index, String(test_case["name"])));
+		}
+	}
+}
+
+TEST_CASE("[GridPathfinder2D] Component labeling") {
+	Ref<GridPathfinder2D> pathfinder;
+
+	SUBCASE("An open region is one component") {
+		pathfinder = make_open_region(Rect2i(0, 0, 8, 6));
+		const int32_t label = pathfinder->get_point_component(Vector2i(0, 0));
+		CHECK(label != 0);
+		for (int y = 0; y < 6; y++) {
+			for (int x = 0; x < 8; x++) {
+				CHECK(pathfinder->get_point_component(Vector2i(x, y)) == label);
+			}
+		}
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(7, 5)));
+	}
+
+	SUBCASE("A solid cell belongs to no component and reaches nothing, itself included") {
+		pathfinder = make_open_region(Rect2i(0, 0, 4, 1));
+		pathfinder->set_point_cost_code(Vector2i(2, 0), 0);
+
+		CHECK(pathfinder->get_point_component(Vector2i(2, 0)) == 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(2, 0), Vector2i(2, 0)));
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(2, 0)));
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(2, 0), Vector2i(0, 0)));
+	}
+
+	SUBCASE("A wall splits the region, and carving a door merges it") {
+		pathfinder = make_open_region(Rect2i(0, 0, 7, 5));
+		for (int y = 0; y < 5; y++) {
+			pathfinder->set_point_cost_code(Vector2i(3, y), 0);
+		}
+
+		const int32_t west = pathfinder->get_point_component(Vector2i(0, 0));
+		const int32_t east = pathfinder->get_point_component(Vector2i(6, 0));
+		CHECK(west != 0);
+		CHECK(east != 0);
+		CHECK(west != east);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(6, 0)));
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(6, 0), Vector2i(0, 0)));
+
+		// Carving a door must rebuild the labeling, not serve the stale one.
+		pathfinder->set_point_cost_code(Vector2i(3, 2), 10);
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(6, 0)));
+		CHECK(pathfinder->get_point_component(Vector2i(0, 0)) == pathfinder->get_point_component(Vector2i(6, 0)));
+
+		// Sealing it again must split them back.
+		pathfinder->set_point_cost_code(Vector2i(3, 2), 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(6, 0)));
+	}
+
+	SUBCASE("Barriers alone split a region with no solid cell in it") {
+		pathfinder = make_open_region(Rect2i(0, 0, 6, 4));
+		// A full-height fence down one column edge: every cell stays walkable.
+		for (int y = 0; y < 4; y++) {
+			pathfinder->set_point_blocked_sides(Vector2i(3, y), GridPathfinder2D::BARRIER_LEFT);
+		}
+
+		CHECK(pathfinder->get_point_component(Vector2i(2, 0)) != 0);
+		CHECK(pathfinder->get_point_component(Vector2i(3, 0)) != 0);
+		CHECK(pathfinder->get_point_component(Vector2i(2, 0)) != pathfinder->get_point_component(Vector2i(3, 0)));
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(5, 3)));
+
+		// Lifting one segment of the fence reconnects both sides.
+		pathfinder->set_point_blocked_sides(Vector2i(3, 1), GridPathfinder2D::BARRIER_NONE);
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(5, 3)));
+	}
+
+	SUBCASE("A barrier is honored from either side of the shared edge") {
+		pathfinder = make_open_region(Rect2i(0, 0, 2, 1));
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(1, 0)));
+
+		// Declared on the west cell's right side only.
+		pathfinder->set_point_blocked_sides(Vector2i(0, 0), GridPathfinder2D::BARRIER_RIGHT);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(1, 0)));
+
+		// And on the east cell's left side only.
+		pathfinder->set_point_blocked_sides(Vector2i(0, 0), GridPathfinder2D::BARRIER_NONE);
+		pathfinder->set_point_blocked_sides(Vector2i(1, 0), GridPathfinder2D::BARRIER_LEFT);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(1, 0)));
+	}
+
+	SUBCASE("Out of bounds and an empty region answer no component") {
+		pathfinder = make_open_region(Rect2i(0, 0, 3, 3));
+		CHECK(pathfinder->get_point_component(Vector2i(-1, 0)) == 0);
+		CHECK(pathfinder->get_point_component(Vector2i(3, 3)) == 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(9, 9)));
+
+		pathfinder->set_region(Rect2i(0, 0, 0, 0));
+		CHECK(pathfinder->get_point_component(Vector2i(0, 0)) == 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(0, 0)));
+	}
+
+	SUBCASE("A region with an offset origin labels in region space") {
+		pathfinder = make_open_region(Rect2i(-4, -3, 5, 4));
+		pathfinder->set_point_cost_code(Vector2i(-2, -3), 0);
+		pathfinder->set_point_cost_code(Vector2i(-2, -2), 0);
+		pathfinder->set_point_cost_code(Vector2i(-2, -1), 0);
+		pathfinder->set_point_cost_code(Vector2i(-2, 0), 0);
+
+		CHECK(pathfinder->get_point_component(Vector2i(-4, -3)) != 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(-4, -3), Vector2i(0, 0)));
+		CHECK(pathfinder->is_reachable(Vector2i(-4, -3), Vector2i(-3, 0)));
+	}
+
+	SUBCASE("Rebuilding after a region change does not serve labels from the old one") {
+		pathfinder = make_open_region(Rect2i(0, 0, 4, 4));
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(3, 3)));
+
+		// A fresh region is solid everywhere, so nothing is in a component.
+		pathfinder->set_region(Rect2i(0, 0, 2, 2));
+		CHECK(pathfinder->get_point_component(Vector2i(0, 0)) == 0);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(1, 1)));
+	}
+
+	SUBCASE("Redeclaring which codes are solid rebuilds the labeling") {
+		pathfinder = make_open_region(Rect2i(0, 0, 5, 1));
+		pathfinder->set_point_cost_code(Vector2i(2, 0), 7);
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(4, 0)));
+
+		PackedByteArray solid;
+		solid.push_back(0);
+		solid.push_back(7);
+		pathfinder->set_solid_codes(solid);
+		CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(4, 0)));
+		CHECK(pathfinder->get_point_component(Vector2i(2, 0)) == 0);
+	}
+}
+
+TEST_CASE("[GridPathfinder2D] Component labeling widens past what 16 bits can name") {
+	// A checkerboard of lone open cells: with four-directional movement every
+	// one of them is its own component. At 512x512 that is 131072 of them,
+	// twice what a uint16 label can carry, so the narrow pass must give up and
+	// the wide pass must produce a correct labeling rather than wrapping two
+	// unconnected cells onto one label.
+	Ref<GridPathfinder2D> pathfinder;
+	pathfinder.instantiate();
+	const int side = 512;
+	pathfinder->set_region(Rect2i(0, 0, side, side));
+
+	PackedByteArray codes;
+	codes.resize(int64_t(side) * int64_t(side));
+	codes.fill(0);
+	int64_t open_cells = 0;
+	for (int y = 0; y < side; y++) {
+		for (int x = 0; x < side; x++) {
+			if (((x + y) & 1) == 0) {
+				codes.write[int64_t(y) * side + x] = 10;
+				open_cells++;
+			}
+		}
+	}
+	pathfinder->set_cost_codes(codes);
+	REQUIRE(open_cells > 65535);
+
+	// Every open cell is isolated: reachable from itself and from nothing else.
+	CHECK(pathfinder->get_point_component(Vector2i(0, 0)) != 0);
+	CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(0, 0)));
+	CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(2, 0)));
+	CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(1, 1)));
+	CHECK(pathfinder->get_point_component(Vector2i(1, 0)) == 0);
+
+	// No two of the sampled open cells may share a label.
+	HashSet<int32_t> seen;
+	int duplicates = 0;
+	for (int y = 0; y < side; y += 7) {
+		for (int x = (y % 2 == 0) ? 0 : 1; x < side; x += 2) {
+			const int32_t label = pathfinder->get_point_component(Vector2i(x, y));
+			if (label == 0 || seen.has(label)) {
+				duplicates++;
+			}
+			seen.insert(label);
+		}
+	}
+	CHECK(duplicates == 0);
+	MESSAGE(vformat("distinct labels sampled past the 16-bit ceiling: %d", seen.size()));
+}
+
+TEST_CASE("[GridPathfinder2D] A cost-only edit keeps the labeling") {
+	// Solidity and barriers are the only inputs to the labeling, so retuning
+	// what a cell costs to walk must not throw it away. The region is large
+	// enough that a rebuild is milliseconds and serving the cached labeling is
+	// nanoseconds, which is what the timing below separates.
+	const int side = 1000;
+	Ref<GridPathfinder2D> pathfinder = make_open_region(Rect2i(0, 0, side, side));
+
+	const uint64_t cold_started = OS::get_singleton()->get_ticks_usec();
+	const int32_t label = pathfinder->get_point_component(Vector2i(0, 0));
+	const uint64_t cold_us = OS::get_singleton()->get_ticks_usec() - cold_started;
+	REQUIRE(label != 0);
+
+	// A pure cost retune: 20 stays non-solid exactly as 10 was.
+	PackedByteArray retune;
+	retune.resize(16);
+	retune.fill(20);
+	pathfinder->update_cost_codes(Rect2i(10, 10, 4, 4), retune);
+	const uint64_t warm_started = OS::get_singleton()->get_ticks_usec();
+	CHECK(pathfinder->get_point_component(Vector2i(0, 0)) == label);
+	const uint64_t warm_us = OS::get_singleton()->get_ticks_usec() - warm_started;
+
+	MESSAGE(vformat("first labeling of %d cells: %d us; query after a cost-only edit: %d us",
+			side * side, int(cold_us), int(warm_us)));
+	CHECK_MESSAGE(warm_us * 10 < cold_us,
+			vformat("a cost-only edit appears to have rebuilt the labeling (%d us against a %d us build)",
+					int(warm_us), int(cold_us)));
+
+	// A solidity edit in the same window must invalidate it.
+	PackedByteArray seal;
+	seal.resize(16);
+	seal.fill(0);
+	pathfinder->update_cost_codes(Rect2i(10, 10, 4, 4), seal);
+	CHECK(pathfinder->get_point_component(Vector2i(11, 11)) == 0);
+	CHECK(pathfinder->get_point_component(Vector2i(0, 0)) != 0);
+}
+
+TEST_CASE("[GridPathfinder2D] Repeated rebuilds do not drift") {
+	Ref<GridPathfinder2D> pathfinder;
+	pathfinder.instantiate();
+	Ref<GridPathfinder2D> open_grid = make_open_region(Rect2i(0, 0, 128, 128));
+	pathfinder = open_grid;
+	for (int y = 0; y < 128; y++) {
+		pathfinder->set_point_cost_code(Vector2i(64, y), 0);
+	}
+	CHECK_FALSE(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(127, 0)));
+
+#ifdef DEBUG_ENABLED
+	// Settle the storage, then flip a door a few hundred times: the frontier and
+	// both label vectors are reused across rebuilds, so nothing may accumulate.
+	for (int i = 0; i < 4; i++) {
+		pathfinder->set_point_cost_code(Vector2i(64, 10), i % 2 == 0 ? 10 : 0);
+		pathfinder->get_point_component(Vector2i(0, 0));
+	}
+	const uint64_t settled = Memory::get_mem_usage();
+	for (int i = 0; i < 400; i++) {
+		pathfinder->set_point_cost_code(Vector2i(64, 10), i % 2 == 0 ? 10 : 0);
+		CHECK(pathfinder->is_reachable(Vector2i(0, 0), Vector2i(127, 0)) == (i % 2 == 0));
+	}
+	CHECK_MESSAGE(Memory::get_mem_usage() == settled,
+			vformat("400 rebuilds drifted by %d bytes", int64_t(Memory::get_mem_usage()) - int64_t(settled)));
+#endif
+}
+
+TEST_CASE("[GridPathfinder2D] Benchmark: rejecting an enclosed destination") {
+	// The case reachability exists to kill: a destination sealed behind a wall,
+	// where the search has no option but to spend the whole budget proving it.
+	// The labeling answers the same question without expanding anything — but
+	// the first query after an edit pays for a flood of the whole region, so
+	// what it buys is a function of how many queries follow one edit.
+	const int side = 200;
+	Ref<GridPathfinder2D> pathfinder = make_open_region(Rect2i(0, 0, side, side));
+	pathfinder->set_node_budget(FIXTURE_NODE_BUDGET);
+	for (int y = 0; y < side; y++) {
+		pathfinder->set_point_cost_code(Vector2i(side / 2, y), 0);
+	}
+	const Vector2i from(1, 1);
+	const Vector2i to(side - 2, side - 2);
+
+	uint64_t started = OS::get_singleton()->get_ticks_usec();
+	pathfinder->get_point_path(from, to);
+	const uint64_t search_us = OS::get_singleton()->get_ticks_usec() - started;
+	CHECK(pathfinder->get_last_search_outcome() == GridPathfinder2D::OUTCOME_BUDGET_EXCEEDED);
+
+	started = OS::get_singleton()->get_ticks_usec();
+	const bool reachable = pathfinder->is_reachable(from, to);
+	const uint64_t cold_us = OS::get_singleton()->get_ticks_usec() - started;
+	CHECK_FALSE(reachable);
+
+	started = OS::get_singleton()->get_ticks_usec();
+	for (int i = 0; i < 1000; i++) {
+		pathfinder->is_reachable(from, to);
+	}
+	const uint64_t warm_us = OS::get_singleton()->get_ticks_usec() - started;
+
+	MESSAGE(vformat("search spends the budget to answer: %d us", int(search_us)));
+	MESSAGE(vformat("first is_reachable, labeling %d cells: %d us", side * side, int(cold_us)));
+	MESSAGE(vformat("1000 further is_reachable calls: %d us", int(warm_us)));
+
+	// A thousand further rejections must stay far below one search.
+	CHECK(warm_us < search_us);
+}
+
 } // namespace TestGridPathfinder2D
