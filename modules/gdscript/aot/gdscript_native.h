@@ -48,6 +48,32 @@ struct Int2 {
 	int32_t x, y;
 };
 
+// Borrowed only inside a closed scalar region that cannot resize arrays,
+// call user code or rebind members. Writable access detaches COW storage.
+struct FloatView {
+	const double *read;
+	double *data;
+	int64_t length;
+
+	bool load(int64_t p_index, double &r_value) const {
+		int64_t i = p_index < 0 ? p_index + length : p_index;
+		if (i < 0 || i >= length) {
+			return false;
+		}
+		r_value = read[i];
+		return true;
+	}
+
+	bool store(int64_t p_index, double p_value) const {
+		int64_t i = p_index < 0 ? p_index + length : p_index;
+		if (!data || i < 0 || i >= length) {
+			return false;
+		}
+		data[i] = p_value;
+		return true;
+	}
+};
+
 class Frame {
 	void *state;
 	bool direct_property(Slot p_value, Slot p_base, uint32_t p_name, bool p_write, int64_t **r_integer = nullptr);
@@ -74,6 +100,9 @@ public:
 	bool load(Slot p_slot, int64_t p_index, bool &r_value) const;
 	bool load(Slot p_slot, int64_t p_index, int64_t &r_value) const;
 	bool assign_int(Slot p_slot, int64_t p_value);
+	bool vectors(Slot p_slot);
+	bool floats(Slot p_slot, bool p_write, FloatView &r_view);
+	bool get_default(Slot p_dst, Slot p_base, Slot p_index, Slot p_default);
 	bool size(Slot p_base, int64_t &r_value);
 	bool instantiate(Slot p_dst, Slot p_base, uint32_t p_method);
 	bool set_and_get(Slot p_dst, Slot p_base, uint32_t p_name, Slot p_src);

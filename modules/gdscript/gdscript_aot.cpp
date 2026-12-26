@@ -49,7 +49,6 @@ struct NativeCall {
 	Variant *members;
 	uint32_t member_count;
 	Variant &result;
-	Callable::CallError &error;
 	Variant discard;
 	Variant *constants;
 	const StringName *names;
@@ -140,35 +139,88 @@ struct NativeCall {
 };
 } // namespace
 
-static void append_native_type(String &r_text, const GDScriptDataType &p_type) {
-	// Match write_data_type's canonical Dictionary[K, Variant] wire representation.
-	const bool implicit_value = p_type.builtin_type == Variant::DICTIONARY && p_type.container_element_types.size() == 1;
-	r_text += vformat("|%d:%d:%s:%d", int(p_type.kind), int(p_type.builtin_type), p_type.native_type, implicit_value ? 2 : p_type.container_element_types.size());
-	for (const GDScriptDataType &element : p_type.container_element_types) {
-		append_native_type(r_text, element);
+namespace {
+// Most exports resolve thousands of small methods at startup. Build the same
+// canonical decimal fields without formatting Variants or copying MethodInfo.
+class NativeSignature {
+	LocalVector<char32_t> chars;
+
+public:
+	void text(const String &p_text) {
+		const uint32_t offset = chars.size();
+		chars.resize(offset + p_text.length());
+		if (!p_text.is_empty()) {
+			memcpy(chars.ptr() + offset, p_text.ptr(), p_text.length() * sizeof(char32_t));
+		}
 	}
-	if (implicit_value) {
-		append_native_type(r_text, GDScriptDataType());
+
+	void number(uint32_t p_number, char32_t p_separator = ':') {
+		chars.push_back(p_separator);
+		char32_t digits[10];
+		int n = 0;
+		do {
+			digits[n++] = '0' + p_number % 10;
+			p_number /= 10;
+		} while (p_number);
+		while (n) {
+			chars.push_back(digits[--n]);
+		}
 	}
-}
+
+	void field(const String &p_name) {
+		chars.push_back(':');
+		text(p_name);
+	}
+
+	void type(const GDScriptDataType &p_type) {
+		// Match write_data_type's canonical Dictionary[K, Variant] wire representation.
+		const bool implicit_value = p_type.builtin_type == Variant::DICTIONARY && p_type.container_element_types.size() == 1;
+		number(p_type.kind, '|');
+		number(p_type.builtin_type);
+		field(p_type.native_type);
+		number(implicit_value ? 2 : p_type.container_element_types.size());
+		for (const GDScriptDataType &element : p_type.container_element_types) {
+			type(element);
+		}
+		if (implicit_value) {
+			type(GDScriptDataType());
+		}
+	}
+
+	void property(const PropertyInfo &p_property) {
+		number(p_property.type, '|');
+		field(p_property.class_name);
+		number(p_property.hint);
+		field(p_property.hint_string);
+		number(p_property.usage);
+	}
+
+	String digest() const {
+		return String::utf32_unchecked(Span(chars.ptr(), chars.size())).sha256_text();
+	}
+};
+} // namespace
 
 String GDScriptAOT::signature(const GDScriptFunction *p_function, const String &p_path) {
-	// Include the owner and VM types so moving a record cannot redirect a call.
-	const MethodInfo method = p_function->get_method_info();
-	String text = p_path + "|" + p_function->get_script()->get_fully_qualified_name() + "::" + String(method.name);
-	text += vformat("|%d|%d|%d", method.flags, method.arguments.size(), method.default_arguments.size());
-	auto append_type = [&](const PropertyInfo &p_property) {
-		text += vformat("|%d:%s:%d:%s:%d", int(p_property.type), p_property.class_name, int(p_property.hint), p_property.hint_string, p_property.usage);
-	};
+	const MethodInfo &method = p_function->method_info;
+	NativeSignature sig;
+	sig.text(p_path);
+	sig.text("|");
+	sig.text(p_function->get_script()->get_fully_qualified_name());
+	sig.text("::");
+	sig.text(method.name);
+	sig.number(method.flags, '|');
+	sig.number(method.arguments.size(), '|');
+	sig.number(method.default_arguments.size(), '|');
 	for (const PropertyInfo &argument : method.arguments) {
-		append_type(argument);
+		sig.property(argument);
 	}
-	append_type(method.return_val);
+	sig.property(method.return_val);
 	for (const GDScriptDataType &type : p_function->argument_types) {
-		append_native_type(text, type);
+		sig.type(type);
 	}
-	append_native_type(text, p_function->return_type);
-	return text.sha256_text();
+	sig.type(p_function->return_type);
+	return sig.digest();
 }
 
 static bool valid_identity(const char *p_value) {
@@ -230,7 +282,7 @@ const GDScriptNative::Binding *GDScriptAOT::resolve(const String &p_build, const
 }
 
 bool GDScriptAOT::invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Suspension &r_suspension, Variant &r_result, Callable::CallError &r_error) {
-	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native, r_suspension };
+	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native, r_suspension };
 	GDScriptNative::Frame frame(&call);
 	const bool completed = p_native.entry(frame, p_missing);
 	if (!completed && call.type_error && call.valid) {
@@ -601,6 +653,17 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 	return valid && ctx.valid;
 }
 
+bool Frame::get_default(Slot p_dst, Slot p_base, Slot p_index, Slot p_default) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const Variant &base = ctx.slot(p_base);
+	if (base.get_type() != Variant::DICTIONARY) {
+		return false;
+	}
+	const Variant *value = VariantInternal::get_dictionary(&base)->getptr(ctx.slot(p_index));
+	VariantInternal::assign_safe_fast(&ctx.target(p_dst), value ? value : &ctx.slot(p_default));
+	return ctx.valid;
+}
+
 bool Frame::get(Slot p_dst, Slot p_base, Slot p_index) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
@@ -760,10 +823,10 @@ static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_cal
 		args[count++] = &p_ctx.slot(slot);
 	}
 	Variant result;
-	p_call(args, count, result);
+	Callable::CallError error;
 	// The VM uses an independent CallError per invocation. In release the
 	// returned Variant (including utility diagnostics) is still observable.
-	p_ctx.error.error = Callable::CallError::CALL_OK;
+	p_call(args, count, result, error);
 	if (!p_ctx.valid) {
 		return false;
 	}
@@ -796,6 +859,30 @@ bool Frame::instantiate(Slot p_dst, Slot p_base, uint32_t p_method) {
 		}
 	}
 	return call(p_dst, p_base, p_method, {});
+}
+
+bool Frame::vectors(Slot p_slot) {
+	const Variant &base = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (base.get_type() != Variant::ARRAY) {
+		return false;
+	}
+	const Array &array = *VariantInternal::get_array(&base);
+	// Overwriting an arbitrary Variant could run an object destructor that
+	// re-enters the script and resizes a borrowed packed array.
+	return array.get_typed_builtin() == Variant::VECTOR2I && !array.is_read_only();
+}
+
+bool Frame::floats(Slot p_slot, bool p_write, FloatView &r_view) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &base = ctx.target(p_slot);
+	if (base.get_type() != Variant::PACKED_FLOAT64_ARRAY) {
+		return false;
+	}
+	PackedFloat64Array &array = *VariantInternal::get_float64_array(&base);
+	r_view.length = array.size();
+	r_view.data = p_write ? array.ptrw() : nullptr;
+	r_view.read = array.ptr();
+	return ctx.valid;
 }
 
 bool Frame::size(Slot p_base, int64_t &r_value) {
@@ -894,7 +981,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 			}
 		}
 	}
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
 		auto try_leaf = [&](GDScriptFunction *fn, GDScriptInstance *instance, const GDScript *script, const Variant **p_values, int p_count) {
 			const Binding *native = fn->native_entry;
 			// Generated leaves read scalar arguments before touching members.
@@ -902,7 +989,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 			// miss goes through the ordinary argument conversion path exactly once.
 			if (native && native->leaf && p_count == fn->get_argument_count() && !GDScriptLanguage::get_singleton()->should_track_call_stack()) {
 				GDScriptAOT::Suspension suspension{ nullptr };
-				NativeCall child{ fn, nullptr, instance ? instance->members.ptrw() : nullptr, instance ? uint32_t(instance->members.size()) : 0, r_result, ctx.error, Variant(), nullptr, nullptr, nullptr, *native, suspension };
+				NativeCall child{ fn, nullptr, instance ? instance->members.ptrw() : nullptr, instance ? uint32_t(instance->members.size()) : 0, r_result, Variant(), nullptr, nullptr, nullptr, *native, suspension };
 				child.borrowed = p_values;
 				child.receiver = script;
 				Frame frame(&child);
@@ -951,7 +1038,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 					}
 				}
 			}
-			callable->callp(p_values, p_count, r_result, ctx.error);
+			callable->callp(p_values, p_count, r_result, r_error);
 			return;
 		}
 		if (base.get_type() == Variant::OBJECT && ctx.valid) {
@@ -962,7 +1049,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 			} else {
 				Object *object = base.is_ref_counted() ? *VariantInternal::get_object(&base) : base.get_validated_object();
 				if (object && method == SNAME("new") && object->is_class_ptr(GDScript::get_class_ptr_static()) && !object->get_script_instance()) {
-					r_result = static_cast<GDScript *>(object)->_new(p_values, p_count, ctx.error);
+					r_result = static_cast<GDScript *>(object)->_new(p_values, p_count, r_error);
 					return;
 				}
 				if (object && p_emit_signal && p_count > 0 && p_values[0]->get_type() == Variant::STRING_NAME) {
@@ -981,7 +1068,7 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 					if (try_leaf(fn, instance, script, p_values, p_count)) {
 						return;
 					}
-					r_result = fn->call(instance, p_values, p_count, ctx.error);
+					r_result = fn->call(instance, p_values, p_count, r_error);
 					if (r_result.get_type() == Variant::NIL && fn->return_type.has_container_element_types()) {
 						r_result = fn->_get_default_variant_for_data_type(fn->return_type);
 					}
@@ -992,49 +1079,49 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 #ifndef DEBUG_ENABLED
 		if (base.get_type() == Variant::OBJECT && p_base != 1 && ctx.valid) {
 			Object *object = base.get_validated_object();
-			if (object && !object->get_script_instance() && ctx.function->_try_call_native_cached(p_method, object, nullptr, &base, const_cast<Variant **>(p_values), p_count, &r_result, ctx.error)) {
+			if (object && !object->get_script_instance() && ctx.function->_try_call_native_cached(p_method, object, nullptr, &base, const_cast<Variant **>(p_values), p_count, &r_result, r_error)) {
 				return;
 			}
 		}
 #endif
-		base.callp(method, p_values, p_count, r_result, ctx.error);
+		base.callp(method, p_values, p_count, r_result, r_error);
 	});
 }
 
 bool Frame::utility(Slot p_dst, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		Variant::call_utility_function(ctx.name(p_name), &r_result, p_values, p_count, ctx.error);
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
+		Variant::call_utility_function(ctx.name(p_name), &r_result, p_values, p_count, r_error);
 	});
 }
 
 bool Frame::construct(Slot p_dst, uint32_t p_type, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		Variant::construct(Variant::Type(p_type), r_result, p_values, p_count, ctx.error);
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
+		Variant::construct(Variant::Type(p_type), r_result, p_values, p_count, r_error);
 	});
 }
 
 bool Frame::script_utility(Slot p_dst, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	GDScriptUtilityFunctions::FunctionPtr function = GDScriptUtilityFunctions::get_function(ctx.name(p_name));
-	return function && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		function(&r_result, p_values, p_count, ctx.error);
+	return function && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
+		function(&r_result, p_values, p_count, r_error);
 	});
 }
 
 bool Frame::builtin_static(Slot p_dst, uint32_t p_type, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		Variant::call_static(Variant::Type(p_type), ctx.name(p_name), p_values, p_count, r_result, ctx.error);
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
+		Variant::call_static(Variant::Type(p_type), ctx.name(p_name), p_values, p_count, r_result, r_error);
 	});
 }
 
 bool Frame::native_static(Slot p_dst, uint32_t p_class, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	MethodBind *bind = ClassDB::get_method(ctx.name(p_class), ctx.name(p_name));
-	return bind && bind->is_static() && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		r_result = bind->call(nullptr, p_values, p_count, ctx.error);
+	return bind && bind->is_static() && invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
+		r_result = bind->call(nullptr, p_values, p_count, r_error);
 	});
 }
 
@@ -1086,13 +1173,13 @@ bool Frame::super_call(Slot p_dst, uint32_t p_method, Args p_args) {
 	if (instance && (instance->get_language() != GDScriptLanguage::get_singleton() || instance->is_placeholder())) {
 		return false;
 	}
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
 		GDScript *script = ctx.function->get_script();
 		while (script->base.is_valid()) {
 			script = script->base.ptr();
 			GDScriptFunction **fn = script->member_functions.getptr(method);
 			if (fn) {
-				r_result = (*fn)->call(static_cast<GDScriptInstance *>(instance), p_values, p_count, ctx.error);
+				r_result = (*fn)->call(static_cast<GDScriptInstance *>(instance), p_values, p_count, r_error);
 				return;
 			}
 		}
@@ -1101,7 +1188,7 @@ bool Frame::super_call(Slot p_dst, uint32_t p_method, Args p_args) {
 		}
 		MethodBind *bind = script->native.is_valid() ? ClassDB::get_method(script->native->get_name(), method) : nullptr;
 		if (bind && owner) {
-			r_result = bind->call(owner, p_values, p_count, ctx.error);
+			r_result = bind->call(owner, p_values, p_count, r_error);
 		} else {
 			ctx.valid = false;
 		}
@@ -1156,7 +1243,7 @@ bool Frame::range(Slot p_value, Slot p_from, Slot p_to, Slot p_step, bool p_firs
 
 bool Frame::array(Slot p_dst, uint32_t p_type, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
 		VariantInternal::init_array(&r_result);
 		Array *result = VariantInternal::get_array(&r_result);
 		if (p_type) {
@@ -1173,7 +1260,7 @@ bool Frame::dictionary(Slot p_dst, uint32_t p_key, uint32_t p_value, Args p_args
 	if (p_args.size() % 2) {
 		return false;
 	}
-	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
+	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
 		VariantInternal::init_dictionary(&r_result);
 		Dictionary *result = VariantInternal::get_dictionary(&r_result);
 		if (p_key || p_value) {

@@ -331,6 +331,15 @@ TEST_SUITE("[Modules][GDScript][Bytecode]") {
 		entries[0].entry = nullptr;
 		CHECK_FALSE(GDScriptAOT::valid_registry(table));
 		entries[0] = entry;
+		entries[0].name_count = 1;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		entries[0] = entry;
+		entries[0].constant_count = 1;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		entries[0] = entry;
+		entries[0].literal_bytes = 8;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		entries[0] = entry;
 		entries[0].signature = "invalid";
 		CHECK_FALSE(GDScriptAOT::valid_registry(table));
 		entries[0] = entry;
