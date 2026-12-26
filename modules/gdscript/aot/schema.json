@@ -193,6 +193,11 @@
       "address",
       "bool"
     ],
+    "write_store_global": [
+      "address",
+      "int",
+      "name"
+    ],
     "write_store_named_global": [
       "address",
       "name"

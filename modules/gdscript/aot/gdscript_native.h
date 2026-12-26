@@ -49,6 +49,9 @@ class Frame {
 
 public:
 	explicit Frame(void *p_state) : state(p_state) {}
+	uint32_t resume_point() const;
+	bool suspend(Slot p_dst, Slot p_src, uint32_t p_resume);
+	bool resumed(Slot p_dst);
 	bool read_int(Slot p_slot, int64_t &r_value) const;
 	bool finish_int(int64_t p_value);
 	bool exact_class() const;
@@ -58,6 +61,7 @@ public:
 	bool script_utility(Slot p_dst, uint32_t p_name, Args p_args);
 	bool native_static(Slot p_dst, uint32_t p_class, uint32_t p_name, Args p_args);
 	bool builtin_static(Slot p_dst, uint32_t p_type, uint32_t p_name, Args p_args);
+	bool global(Slot p_dst, uint32_t p_name);
 	bool member(Slot p_value, uint32_t p_name, bool p_set);
 	bool script_static(Slot p_value, Slot p_class, uint32_t p_index, bool p_set);
 	bool super_call(Slot p_dst, uint32_t p_method, Args p_args);

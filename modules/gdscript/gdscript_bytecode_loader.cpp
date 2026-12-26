@@ -1468,7 +1468,7 @@ class GDScriptBytecodeLoader::LoadContext {
 					reader.read_utf8_string(build, false) != OK || reader.read_utf8_string(id, false) != OK || reader.read_utf8_string(signature, false) != OK ||
 					build.length() != 64 || id.length() != 64 || !build.is_valid_hex_number(false) || !id.is_valid_hex_number(false) ||
 					native_ids.has(id) || signature != GDScriptAOT::signature(function, local_classes[0]->get_path() + "::" + member) || function->_static != (static_init || bool(function->method_info.flags & METHOD_FLAG_STATIC))) {
-				return reader.fail(ERR_INVALID_DATA, "Malformed or mismatched native function record.");
+				return reader.fail(ERR_INVALID_DATA, vformat("Malformed or mismatched native function record. %s::%s", local_classes[0]->get_path(), member));
 			}
 			native_ids.insert(id);
 			function->_default_arg_count = function->method_info.default_arguments.size();

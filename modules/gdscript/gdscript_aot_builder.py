@@ -1,11 +1,21 @@
 """Generate a forwarding observer for the typed compiler interface, never for a script."""
 
+import json
 import re
+from pathlib import Path
 
 
 def make_capture(target, source, env):
     with open(str(source[0]), encoding="utf-8") as interface:
-        methods = re.findall(r"virtual void (\w+)\(([^)]*)\) = 0;", interface.read())
+        text = interface.read()
+        methods = re.findall(r"virtual void (\w+)\(([^\n]*)\) = 0;", text)
+        schema = json.loads((Path(str(source[0])).parent / "aot/schema.json").read_text())
+        declared = set(re.findall(r"virtual void ((?:write_|start_for|start_while)\w*)\(", text)) - {
+            "write_start",
+            "write_newline",
+        }
+        if declared != set(schema["operations"]) or not declared.issubset(dict(methods)):
+            raise ValueError("AOT capture and compiler schema disagree")
     with open(str(target[0]), "w", encoding="utf-8") as output:
         for name, parameters in methods:
             if name in ("write_start", "write_newline") or not name.startswith(("write_", "start_for", "start_while")):

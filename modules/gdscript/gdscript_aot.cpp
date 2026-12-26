@@ -55,6 +55,7 @@ struct NativeCall {
 	const StringName *names;
 	const GDScriptDataType *types;
 	const GDScriptNative::Binding &binding;
+	GDScriptAOT::Suspension &suspension;
 	bool valid = true;
 
 	const StringName &name(uint32_t p_index) {
@@ -127,9 +128,14 @@ struct NativeCall {
 } // namespace
 
 static void append_native_type(String &r_text, const GDScriptDataType &p_type) {
-	r_text += vformat("|%d:%d:%s:%d", int(p_type.kind), int(p_type.builtin_type), p_type.native_type, p_type.container_element_types.size());
+	// Match write_data_type's canonical Dictionary[K, Variant] wire representation.
+	const bool implicit_value = p_type.builtin_type == Variant::DICTIONARY && p_type.container_element_types.size() == 1;
+	r_text += vformat("|%d:%d:%s:%d", int(p_type.kind), int(p_type.builtin_type), p_type.native_type, implicit_value ? 2 : p_type.container_element_types.size());
 	for (const GDScriptDataType &element : p_type.container_element_types) {
 		append_native_type(r_text, element);
+	}
+	if (implicit_value) {
+		append_native_type(r_text, GDScriptDataType());
 	}
 }
 
@@ -210,13 +216,53 @@ const GDScriptNative::Binding *GDScriptAOT::resolve(const String &p_build, const
 	return nullptr;
 }
 
-bool GDScriptAOT::invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Variant &r_result, Callable::CallError &r_error) {
-	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native };
+bool GDScriptAOT::invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Suspension &r_suspension, Variant &r_result, Callable::CallError &r_error) {
+	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native, r_suspension };
 	GDScriptNative::Frame frame(&call);
 	return p_native.entry(frame, p_missing) && call.valid && r_error.error == Callable::CallError::CALL_OK;
 }
 
 namespace GDScriptNative {
+uint32_t Frame::resume_point() const {
+	const GDScriptFunction::CallState *previous = static_cast<NativeCall *>(state)->suspension.previous;
+	return previous ? previous->ip : 0;
+}
+
+bool Frame::resumed(Slot p_dst) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	if (!ctx.suspension.previous) {
+		return false;
+	}
+	ctx.target(p_dst) = ctx.suspension.previous->result;
+	return ctx.valid;
+}
+
+bool Frame::suspend(Slot p_dst, Slot p_src, uint32_t p_resume) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const Variant &source = ctx.slot(p_src);
+	if (source.get_type() == Variant::SIGNAL) {
+		ctx.result = source;
+	} else {
+		if (source.get_type() == Variant::OBJECT) {
+			bool freed = false;
+			Object *object = source.get_validated_object_with_check(freed);
+			if (freed) {
+				ctx.valid = false;
+				return true;
+			}
+			if (object && object->is_class_ptr(GDScriptFunctionState::get_class_ptr_static())) {
+				ctx.result = Signal(object, SNAME("completed"));
+				ctx.suspension.next = p_resume;
+				return true;
+			}
+		}
+		ctx.target(p_dst) = source;
+		return false;
+	}
+	ctx.suspension.next = p_resume;
+	return true;
+}
+
 bool Frame::read_int(Slot p_slot, int64_t &r_value) const {
 	const Variant &v = static_cast<NativeCall *>(state)->slot(p_slot);
 	if (v.get_type() != Variant::INT) {
@@ -421,6 +467,17 @@ bool Frame::script_static(Slot p_value, Slot p_class, uint32_t p_index, bool p_s
 	} else {
 		ctx.target(p_value) = script->static_variables[p_index];
 	}
+	return ctx.valid;
+}
+
+bool Frame::global(Slot p_dst, uint32_t p_name) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	const int *index = language->get_global_map().getptr(ctx.name(p_name));
+	if (!index || *index < 0 || *index >= language->get_global_array_size()) {
+		return false;
+	}
+	ctx.target(p_dst) = language->get_global_array()[*index];
 	return ctx.valid;
 }
 

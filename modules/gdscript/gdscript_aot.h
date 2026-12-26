@@ -35,8 +35,12 @@
 
 class GDScriptAOT {
 public:
+	struct Suspension {
+		const GDScriptFunction::CallState *previous;
+		uint32_t next = 0;
+	};
 	static String signature(const GDScriptFunction *p_function, const String &p_path);
 	static bool valid_registry(const GDScriptNative::Registry &p_registry);
 	static const GDScriptNative::Binding *resolve(const String &p_build, const String &p_id, const String &p_signature);
-	static bool invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Variant &r_result, Callable::CallError &r_error);
+	static bool invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Suspension &r_suspension, Variant &r_result, Callable::CallError &r_error);
 };

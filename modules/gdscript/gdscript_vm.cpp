@@ -1395,15 +1395,80 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	bool awaited = false;
 	Variant *variant_addresses[ADDR_TYPE_MAX] = { stack, func->_constants_ptr, p_instance ? p_instance->members.ptrw() : nullptr };
 
+	// Both execution paths store live slots in an ordinary GDScriptFunctionState.
+	// For native functions ip is the generated continuation ordinal.
+	auto suspend_call = [&](Signal &sig, int p_resume) -> bool {
+		Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
+		gdfs->function = func;
+
+		gdfs->state.stack.resize(alloca_size);
+
+		// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
+		for (int i = FIXED_ADDRESSES_MAX; i < func->_stack_size; i++) {
+			memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
+		}
+		gdfs->state.stack_size = func->_stack_size;
+		gdfs->state.ip = p_resume;
+		gdfs->state.line = line;
+		gdfs->state.script = func->_script;
+		{
+			MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
+			func->_script->pending_func_states.add(&gdfs->scripts_list);
+			if (p_instance) {
+				gdfs->state.instance = p_instance;
+				p_instance->pending_func_states.add(&gdfs->instances_list);
+			} else {
+				gdfs->state.instance = nullptr;
+			}
+		}
+#ifdef DEBUG_ENABLED
+		gdfs->state.function_name = func->name;
+		gdfs->state.script_path = func->_script->get_script_path();
+#endif
+		gdfs->state.defarg = defarg;
+		gdfs->function = func;
+
+		CallState *const current_state = (vm_state.inline_frame_top == cold_state.entry_inline_frame_top) ? p_state : nullptr;
+		if (current_state) {
+			// Pass down the signal from the first state.
+			gdfs->state.completed = current_state->completed;
+		} else {
+			gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
+		}
+
+		Variant state_variant(gdfs);
+		if (cold_state.active_ret_slot != nullptr) {
+			*cold_state.active_ret_slot = state_variant;
+		}
+
+		Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(state_variant), Object::CONNECT_ONE_SHOT);
+		if (err != OK) {
+#ifdef DEBUG_ENABLED
+			err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
+#endif
+			return false;
+		}
+
+		return true;
+	};
+
 	// A native record always has a null code pointer. All inline pushes require
 	// bytecode, so direct and cached calls share argument validation and cleanup.
 	if (unlikely(func->native_entry != nullptr)) {
-		if (!GDScriptAOT::invoke(*func->native_entry, func, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, defarg, retvalue, r_err)) {
+		GDScriptAOT::Suspension suspension{ p_state };
+		if (!GDScriptAOT::invoke(*func->native_entry, func, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, defarg, suspension, retvalue, r_err)) {
 			if (r_err.error == Callable::CallError::CALL_OK) {
 				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
 			}
 			retvalue = func->_get_default_variant_for_data_type(func->return_type);
 			ERR_PRINT("Native script call failed: " + String(func->name));
+		} else if (suspension.next) {
+			Signal signal = retvalue;
+			awaited = suspend_call(signal, suspension.next);
+			if (!awaited) {
+				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+				retvalue = func->_get_default_variant_for_data_type(func->return_type);
+			}
 		}
 		goto native_done;
 	}
@@ -4142,57 +4207,9 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				}
 
 				if (is_signal) {
-					Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
-					gdfs->function = func;
-
-					gdfs->state.stack.resize(alloca_size);
-
-					// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
-					for (int i = FIXED_ADDRESSES_MAX; i < func->_stack_size; i++) {
-						memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
-					}
-					gdfs->state.stack_size = func->_stack_size;
-					gdfs->state.ip = ip + 2;
-					gdfs->state.line = line;
-					gdfs->state.script = func->_script;
-					{
-						MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
-						func->_script->pending_func_states.add(&gdfs->scripts_list);
-						if (p_instance) {
-							gdfs->state.instance = p_instance;
-							p_instance->pending_func_states.add(&gdfs->instances_list);
-						} else {
-							gdfs->state.instance = nullptr;
-						}
-					}
-#ifdef DEBUG_ENABLED
-					gdfs->state.function_name = func->name;
-					gdfs->state.script_path = func->_script->get_script_path();
-#endif
-					gdfs->state.defarg = defarg;
-					gdfs->function = func;
-
-					CallState *const current_state = (vm_state.inline_frame_top == cold_state.entry_inline_frame_top) ? p_state : nullptr;
-					if (current_state) {
-						// Pass down the signal from the first state.
-						gdfs->state.completed = current_state->completed;
-					} else {
-						gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
-					}
-
-					Variant state_variant(gdfs);
-					if (cold_state.active_ret_slot != nullptr) {
-						*cold_state.active_ret_slot = state_variant;
-					}
-
-					Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(state_variant), Object::CONNECT_ONE_SHOT);
-					if (err != OK) {
-#ifdef DEBUG_ENABLED
-						err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
-#endif
+					if (!suspend_call(sig, ip + 2)) {
 						OPCODE_BREAK;
 					}
-
 					awaited = true;
 
 #ifdef DEBUG_ENABLED

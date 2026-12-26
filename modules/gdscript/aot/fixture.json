@@ -9,7 +9,7 @@
   ],
   "result": 14,
   "diagnostics": [
-    "await"
+    "abstract"
   ],
   "reference": "bool twice(GDScriptNative::Frame &f, uint32_t) { return f.evaluate(4, 6, 3, 3) && f.finish(4); }",
   "binding": [
