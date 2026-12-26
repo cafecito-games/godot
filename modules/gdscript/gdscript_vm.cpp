@@ -544,6 +544,12 @@ void GDScriptFunction::_profile_native_call(uint64_t p_t_taken, const String &p_
 
 #endif // DEBUG_ENABLED
 
+void GDScriptFunction::_report_runtime_error(const String &p_message) const {
+	// Release records have no line opcodes. Report the function and script
+	// instead of fabricating a source line.
+	_err_print_error(String(name).utf8().get_data(), _script ? _script->get_path().utf8().get_data() : "", 0, p_message.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+}
+
 Variant GDScriptFunction::_get_default_variant_for_data_type(const GDScriptDataType &p_data_type) {
 	if (p_data_type.kind == GDScriptDataType::BUILTIN) {
 		if (p_data_type.builtin_type == Variant::ARRAY) {
@@ -1516,13 +1522,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				uint32_t op_signature = code_ptr[ip + 5];
 				uint32_t actual_signature = (a->get_type() << 8) | (b->get_type());
 
-#ifdef DEBUG_ENABLED
-				if (op == Variant::OP_DIVIDE || op == Variant::OP_MODULE) {
-					// Don't optimize division and modulo since there's not check for division by zero with validated calls.
+				// The validated evaluator assumes integer divisors are nonzero.
+				// A type match cannot prove this, including on a warm cache hit.
+				if (unlikely(op == Variant::OP_DIVIDE || op == Variant::OP_MODULE)) {
 					op_signature = 0xFFFF;
-					code_ptr[ip + 5] = op_signature;
 				}
-#endif
 
 				// Check if this is the first run. If so, store the current signature for the optimized path.
 				if (unlikely(op_signature == 0)) {
@@ -1576,6 +1580,10 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					Variant::evaluate(op, *a, *b, ret, valid);
 #else
 					Variant::evaluate(op, *a, *b, *dst, valid);
+					if (unlikely(!valid && (op == Variant::OP_DIVIDE || op == Variant::OP_MODULE))) {
+						func->_report_runtime_error(String(*dst) + " in operator '" + Variant::get_operator_name(op) + "'.");
+						OPCODE_BREAK;
+					}
 #endif
 #ifdef DEBUG_ENABLED
 					if (!valid) {
@@ -3096,22 +3104,28 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				GD_ERR_BREAK(to_type < 0 || to_type >= Variant::VARIANT_MAX);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
+#endif
 					OPCODE_BREAK;
 				}
-#endif
 
 				Callable::CallError err;
 				Variant::construct(to_type, *dst, (const Variant **)&src, 1, err);
 
+				if (unlikely(err.error != Callable::CallError::CALL_OK)) {
+					String message = "Invalid cast: could not convert value to '" + Variant::get_type_name(to_type) + "'.";
 #ifdef DEBUG_ENABLED
-				if (err.error != Callable::CallError::CALL_OK) {
-					err_text = "Invalid cast: could not convert value to '" + Variant::get_type_name(to_type) + "'.";
+					err_text = message;
+#else
+					func->_report_runtime_error(message);
+#endif
 					OPCODE_BREAK;
 				}
-#endif
 
 				ip += 4;
 			}
@@ -3126,16 +3140,23 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				GDScriptNativeClass *nc = Object::cast_to<GDScriptNativeClass>(to_type->operator Object *());
 				GD_ERR_BREAK(!nc);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
-					OPCODE_BREAK;
-				}
-				if (src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL) {
-					err_text = "Invalid cast: can't convert a non-object value to an object type.";
-					OPCODE_BREAK;
-				}
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
 #endif
+					OPCODE_BREAK;
+				}
+				if (unlikely(src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL)) {
+#ifdef DEBUG_ENABLED
+					err_text = "Invalid cast: can't convert a non-object value to an object type.";
+#else
+					func->_report_runtime_error("Invalid cast: can't convert a non-object value to an object type.");
+#endif
+					OPCODE_BREAK;
+				}
 				Object *src_obj = (src->get_type() == Variant::OBJECT) ? src->operator Object *() : nullptr;
 
 				if (src_obj && src_obj->get_class_name() != nc->get_name() && !ClassDB::is_parent_class(src_obj->get_class_name(), nc->get_name())) {
@@ -3158,16 +3179,23 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 				GD_ERR_BREAK(!base_type);
 
+				bool freed = false;
+				if (src->get_type() == Variant::OBJECT && !src->get_validated_object_with_check(freed) && freed) {
 #ifdef DEBUG_ENABLED
-				if (src->operator Object *() && !src->get_validated_object()) {
 					err_text = "Trying to cast a freed object.";
-					OPCODE_BREAK;
-				}
-				if (src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL) {
-					err_text = "Trying to assign a non-object value to a variable of type '" + base_type->get_path().get_file() + "'.";
-					OPCODE_BREAK;
-				}
+#else
+					func->_report_runtime_error("Trying to cast a freed object.");
 #endif
+					OPCODE_BREAK;
+				}
+				if (unlikely(src->get_type() != Variant::OBJECT && src->get_type() != Variant::NIL)) {
+#ifdef DEBUG_ENABLED
+					err_text = "Trying to assign a non-object value to a variable of type '" + base_type->get_path().get_file() + "'.";
+#else
+					func->_report_runtime_error("Invalid cast: can't convert a non-object value to an object type.");
+#endif
+					OPCODE_BREAK;
+				}
 
 				bool valid = false;
 
@@ -3604,6 +3632,11 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					} else {
 						err_text = func->_get_call_error(vformat("function '%s' in base '%s'", methodstr, basestr), (const Variant **)argptrs, argc, temp_ret, err);
 					}
+					OPCODE_BREAK;
+				}
+#else
+				if (unlikely(err.error == Callable::CallError::CALL_ERROR_INSTANCE_IS_NULL && base->get_type() == Variant::CALLABLE)) {
+					func->_report_runtime_error("Attempt to call function '" + String(*base) + "' on a null instance.");
 					OPCODE_BREAK;
 				}
 #endif // DEBUG_ENABLED

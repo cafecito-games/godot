@@ -558,10 +558,33 @@ bool Frame::test(Slot p_dst, Slot p_src, uint32_t p_type) {
 
 bool Frame::cast(Slot p_dst, Slot p_src, uint32_t p_type) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
-	if (p_type < 256) {
-		return assign(p_dst, p_src, p_type);
+	const Variant &src = ctx.slot(p_src);
+	bool freed = false;
+	if (src.get_type() == Variant::OBJECT && !src.get_validated_object_with_check(freed) && freed) {
+		ctx.function->_report_runtime_error("Trying to cast a freed object.");
+		ctx.type_error = true;
+		return false;
 	}
-	return assign(p_dst, ctx.type(p_type).is_type(ctx.slot(p_src)) ? p_src : NIL);
+	if (p_type < 256) {
+		const Variant *arg = &src;
+		Callable::CallError err;
+		Variant converted;
+		Variant::construct(Variant::Type(p_type), converted, &arg, 1, err);
+		if (err.error != Callable::CallError::CALL_OK) {
+			ctx.function->_report_runtime_error("Invalid cast: could not convert value to '" + Variant::get_type_name(Variant::Type(p_type)) + "'.");
+			ctx.type_error = true;
+			return false;
+		}
+		ctx.target(p_dst) = std::move(converted);
+		return ctx.valid;
+	}
+	const GDScriptDataType type = ctx.type(p_type);
+	if (type.kind != GDScriptDataType::BUILTIN && src.get_type() != Variant::OBJECT && src.get_type() != Variant::NIL) {
+		ctx.function->_report_runtime_error("Invalid cast: can't convert a non-object value to an object type.");
+		ctx.type_error = true;
+		return false;
+	}
+	return assign(p_dst, type.is_type(src) ? p_src : NIL);
 }
 
 bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right) {
@@ -593,9 +616,15 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 				case Variant::OP_SHIFT_LEFT:
 					return uint64_t(b) < 64 && assign_int(p_dst, int64_t(uint64_t(a) << b));
 				case Variant::OP_MODULE:
-					return b && assign_int(p_dst, b == -1 ? 0 : a % b);
+					if (!b) {
+						break;
+					}
+					return assign_int(p_dst, b == -1 ? 0 : a % b);
 				case Variant::OP_DIVIDE:
-					return b && assign_int(p_dst, b == -1 ? int64_t(0u - uint64_t(a)) : a / b);
+					if (!b) {
+						break;
+					}
+					return assign_int(p_dst, b == -1 ? int64_t(0u - uint64_t(a)) : a / b);
 				case Variant::OP_EQUAL:
 					return boolean(p_dst, a == b);
 				case Variant::OP_NOT_EQUAL:
@@ -649,6 +678,9 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 	Variant::evaluate(Variant::Operator(p_operator), left, right, result, valid);
 	if (valid) {
 		ctx.target(p_dst) = result;
+	} else if (p_operator == Variant::OP_DIVIDE || p_operator == Variant::OP_MODULE) {
+		ctx.function->_report_runtime_error(String(result) + " in operator '" + Variant::get_operator_name(Variant::Operator(p_operator)) + "'.");
+		ctx.type_error = true;
 	}
 	return valid && ctx.valid;
 }
@@ -827,7 +859,7 @@ static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_cal
 	// The VM uses an independent CallError per invocation. In release the
 	// returned Variant (including utility diagnostics) is still observable.
 	p_call(args, count, result, error);
-	if (!p_ctx.valid) {
+	if (!p_ctx.valid || p_ctx.type_error) {
 		return false;
 	}
 	if (p_dst != NIL) {
@@ -1039,6 +1071,10 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 				}
 			}
 			callable->callp(p_values, p_count, r_result, r_error);
+			if (r_error.error == Callable::CallError::CALL_ERROR_INSTANCE_IS_NULL) {
+				ctx.function->_report_runtime_error("Attempt to call function '" + String(base) + "' on a null instance.");
+				ctx.type_error = true;
+			}
 			return;
 		}
 		if (base.get_type() == Variant::OBJECT && ctx.valid) {
