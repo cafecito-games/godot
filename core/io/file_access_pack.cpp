@@ -316,6 +316,10 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	bool enc_directory = (pack_flags & PACK_DIR_ENCRYPTED);
 	bool rel_filebase = (pack_flags & PACK_REL_FILEBASE); // Note: Always enabled for V3.
 	bool sparse_bundle = (pack_flags & PACK_SPARSE_BUNDLE);
+#ifdef TOOLS_ENABLED
+	const bool audit = OS::get_singleton()->get_cmdline_args().find("--aot-inspect") != nullptr;
+	ERR_FAIL_COND_V(audit && (!enc_directory || sparse_bundle || !pck_start_pos), false);
+#endif
 	String salt;
 
 	uint64_t file_base = f->get_64();
@@ -384,6 +388,9 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		f->get_buffer(md5, 16);
 		uint32_t flags = f->get_32();
 
+#ifdef TOOLS_ENABLED
+		ERR_FAIL_COND_V_MSG(audit && (flags != PACK_FILE_ENCRYPTED || PackedData::get_singleton()->has_path(path)), false, "Expected a unique encrypted file: " + path);
+#endif
 		if (flags & PACK_FILE_REMOVAL) { // The file was removed.
 			PackedData::get_singleton()->remove_path(path);
 		} else {

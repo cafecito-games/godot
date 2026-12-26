@@ -153,6 +153,9 @@
 
 #ifdef MODULE_GDSCRIPT_ENABLED
 #include "modules/gdscript/gdscript.h"
+#ifdef TOOLS_ENABLED
+#include "modules/gdscript/gdscript_aot_export.h"
+#endif
 #if defined(TOOLS_ENABLED) && !defined(GDSCRIPT_NO_LSP)
 #include "modules/gdscript/language_server/gdscript_language_server.h"
 #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
@@ -1707,6 +1710,20 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			cmdline_tool = true;
 			wait_for_import = true;
 			quit_after = 1;
+		} else if (arg == "--aot-plan" || arg == "--aot-inspect" || arg == "--aot-selection") {
+			const int required = arg == "--aot-selection" ? 1 : 2;
+			main_args.push_back(arg);
+			for (int index = 0; index < required; index++) {
+				if (!N || N->get().begins_with("--")) {
+					OS::get_singleton()->print("Missing AOT argument.\n");
+					goto error;
+				}
+				main_args.push_back(N->get());
+				N = N->next();
+			}
+			editor = true;
+			cmdline_tool = true;
+			wait_for_import = arg != "--aot-inspect";
 		} else if (arg == "--export-release" || arg == "--export-debug" ||
 				arg == "--export-pack" || arg == "--export-patch") { // Export project
 			// Actually handling is done in start().
@@ -4074,6 +4091,12 @@ int Main::start() {
 
 	main_timer_sync.init(OS::get_singleton()->get_ticks_usec());
 	List<String> args = OS::get_singleton()->get_cmdline_args();
+#if defined(TOOLS_ENABLED) && defined(MODULE_GDSCRIPT_ENABLED)
+	if (const auto *inspect = args.find("--aot-inspect")) {
+		return GDScriptAOTExport::inspect(inspect->next()->get(), inspect->next()->next()->get()) == OK ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+	ERR_FAIL_COND_V(args.find("--aot-selection") && !args.find("--export-release"), EXIT_FAILURE);
+#endif
 
 	for (List<String>::Element *E = args.front(); E; E = E->next()) {
 		// First check parameters that do not have an argument to the right.
@@ -4162,6 +4185,11 @@ int Main::start() {
 			} else if (E->get() == "--gdscript-docs") {
 				gdscript_docs_path = E->next()->get();
 #endif
+			} else if (E->get() == "--aot-selection") {
+				// The export plugin consumes this pair from the original arguments.
+			} else if (E->get() == "--aot-plan") {
+				_export_preset = E->next()->get();
+				export_pack_only = true;
 			} else if (E->get() == "--export-release") {
 				ERR_FAIL_COND_V_MSG(!editor && !found_project, EXIT_FAILURE, "Please provide a valid project path when exporting, aborting.");
 				editor = true; //needs editor
@@ -4641,7 +4669,7 @@ int Main::start() {
 			sml->get_root()->add_child(editor_node);
 
 			if (!_export_preset.is_empty()) {
-				editor_node->export_preset(_export_preset, positional_arg, export_debug, export_pack_only, install_android_build_template, export_patch, patches);
+				editor_node->export_preset(_export_preset, args.find("--aot-plan") ? positional_arg + ".pck" : positional_arg, export_debug, export_pack_only, install_android_build_template, export_patch, patches);
 				game_path = ""; // Do not load anything.
 			}
 

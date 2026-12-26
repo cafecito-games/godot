@@ -2701,6 +2701,13 @@ Error EditorExportPlatform::export_pack(const Ref<EditorExportPreset> &p_preset,
 		notifier.finish();
 		return err;
 	}
+	// Use the ordinary filtered traversal, but never construct a distributable for a plan.
+	if (OS::get_singleton()->get_cmdline_args().find("--aot-plan")) {
+		auto discard = [](const Ref<EditorExportPreset> &, void *, const String &, const Vector<uint8_t> &, int, int, const Vector<String> &, const Vector<String> &, const Vector<uint8_t> &, uint64_t, bool) { return OK; };
+		err = export_project_files(p_preset, p_debug, discard, nullptr, nullptr);
+		Error finish_error = notifier.finish();
+		return err == OK ? finish_error : err;
+	}
 	String staging_path;
 	err = _save_pack_staged(p_preset, p_debug, p_path, &staging_path);
 	Error end_error = notifier.finish();

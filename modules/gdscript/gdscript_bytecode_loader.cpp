@@ -30,6 +30,7 @@
 
 #include "gdscript_bytecode_loader.h"
 
+#include "gdscript_aot.h"
 #include "gdscript_bytecode_abi.gen.h"
 #include "gdscript_bytecode_verifier.h"
 #include "gdscript_cache.h"
@@ -342,6 +343,9 @@ struct DecodedGlobalStore {
 
 class GDScriptBytecodeLoader::LoadContext {
 	const CafecitoExtensions::BytecodeProfile *profile = CafecitoExtensions::bytecode_profile;
+	bool mixed = false;
+	HashSet<String> native_ids;
+	Array *inspection = nullptr;
 	BytecodeReader reader;
 	Vector<uint8_t> decompressed_payload;
 	GDScriptBytecodeExternalResolver *resolver = nullptr;
@@ -1351,6 +1355,54 @@ class GDScriptBytecodeLoader::LoadContext {
 			return error;
 		}
 
+		bool native = false;
+		if (mixed) {
+			error = reader.read_bool(native);
+			if (error != OK) {
+				return error;
+			}
+		}
+		Dictionary record;
+		if (inspection && p_lambda_depth == 0) {
+			const String owner = p_owning_script->fully_qualified_name.trim_prefix(local_classes[0]->fully_qualified_name).trim_prefix("::").replace("::", ".");
+			record["member"] = (owner.is_empty() ? String() : owner + ".") + String(function->name);
+			record["kind"] = native ? "native" : "bytecode";
+			record["words"] = 0;
+			record["constants"] = 0;
+			record["names"] = 0;
+			record["jumps"] = 0;
+			inspection->push_back(record);
+		}
+		if (native) {
+			String build;
+			String id;
+			String signature;
+			if (p_lambda_depth || vararg_index != -1 || instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count ||
+					reader.read_utf8_string(build, false) != OK || reader.read_utf8_string(id, false) != OK || reader.read_utf8_string(signature, false) != OK ||
+					build.length() != 64 || id.length() != 64 || !build.is_valid_hex_number(false) || !id.is_valid_hex_number(false) ||
+					native_ids.has(id) || signature != GDScriptAOT::signature(function) || function->_static != bool(function->method_info.flags & METHOD_FLAG_STATIC)) {
+				return reader.fail(ERR_INVALID_DATA, "Malformed or mismatched native function record.");
+			}
+			native_ids.insert(id);
+			function->_default_arg_count = function->method_info.default_arguments.size();
+			if (inspection) {
+				record["build"] = build;
+				record["id"] = id;
+				record["signature"] = signature;
+				static const GDScriptNative::Binding inspected{};
+				function->native_entry = &inspected;
+			} else {
+				function->native_entry = GDScriptAOT::resolve(build, id, signature);
+				if (!function->native_entry || function->native_entry->slots < uint32_t(stack_size) || function->native_entry->slots > MAX_STACK_SIZE ||
+						function->native_entry->slots * sizeof(Variant) > MAX_FRAME_ALLOCA_BYTES) {
+					return reader.fail(ERR_INVALID_DATA, "No compatible native registration.");
+				}
+				function->_stack_size = function->native_entry->slots;
+			}
+			function->prepare_vm_frame_metadata();
+			r_function = function_guard.release();
+			return OK;
+		}
 		uint32_t temp_slot_count = 0;
 		error = reader.read_u32(temp_slot_count);
 		if (error != OK) {
@@ -1911,10 +1963,10 @@ class GDScriptBytecodeLoader::LoadContext {
 					return reader.fail(ERR_INVALID_DATA, vformat("Function \"%s\" OPCODE_STORE_GLOBAL operand at offset %d must be masked to 0 in bytecode.", String(function->name), code_offset));
 				}
 				HashMap<StringName, int>::ConstIterator global_entry = global_map.find(global_name);
-				if (!global_entry) {
+				if (!global_entry && !inspection) {
 					return reader.fail(ERR_CANT_RESOLVE, vformat("Global \"%s\" referenced by function \"%s\" does not exist in runtime global map.", String(global_name), String(function->name)));
 				}
-				function->code.write[code_offset] = global_entry->value;
+				function->code.write[code_offset] = global_entry ? global_entry->value : 0;
 				store_offsets.write[index] = code_offset;
 			}
 			if (!store_offsets.is_empty()) {
@@ -1968,6 +2020,12 @@ class GDScriptBytecodeLoader::LoadContext {
 			function->_lambdas_ptr = function->lambdas.ptrw();
 		}
 
+		if (inspection && p_lambda_depth == 0) {
+			record["words"] = function->code.size();
+			record["constants"] = function->constants.size();
+			record["names"] = function->global_names.size();
+			record["jumps"] = function->default_arguments.size();
+		}
 		function->prepare_vm_frame_metadata();
 		r_function = function_guard.release();
 		return OK;
@@ -2270,6 +2328,8 @@ public:
 	LoadContext(const Vector<uint8_t> &p_buffer, GDScriptBytecodeExternalResolver *p_resolver, String *r_error_message) :
 			reader(p_buffer, r_error_message), resolver(p_resolver) {}
 
+	void inspect_into(Array &r_records) { inspection = &r_records; }
+
 	Error read_header_and_flags(GDScriptBytecodeLoader::HeaderInfo &r_header) {
 		uint8_t magic[16] = {};
 		const size_t magic_size = profile ? sizeof(profile->id) : sizeof(MAGIC);
@@ -2289,7 +2349,8 @@ public:
 		if (error != OK) {
 			return error;
 		}
-		if (r_header.format_version != FORMAT_VERSION) {
+		mixed = r_header.format_version == GDScriptNative::FORMAT;
+		if (!mixed && r_header.format_version != FORMAT_VERSION) {
 			return reader.fail(ERR_INVALID_DATA, vformat("Unsupported GDScript bytecode format_version %d (expected %d).", r_header.format_version, FORMAT_VERSION));
 		}
 
@@ -2556,6 +2617,15 @@ public:
 			}
 		}
 
+		if (mixed && native_ids.is_empty()) {
+			rollback_bodies();
+			return reader.fail(ERR_INVALID_DATA, "Mixed script contains no native entries.");
+		}
+		if (inspection) {
+			// Never initialize or publish scripts decoded for inspection.
+			rollback_bodies();
+			return OK;
+		}
 		// Initialize static default values and mark valid only after every class passes verification.
 		for (int index = 0; index < local_classes.size(); index++) {
 			local_classes[index]->_static_default_init();
@@ -2699,6 +2769,46 @@ Error GDScriptBytecodeLoader::load_full(
 	}
 	return OK;
 }
+
+#ifdef TOOLS_ENABLED
+Error GDScriptBytecodeLoader::inspect(const Vector<uint8_t> &p_buffer, const String &p_path, Array &r_records, String *r_error) {
+	// Do not load resources, execute initializers, or consult a live registry.
+	class OfflineResolver : public GDScriptBytecodeExternalResolver {
+	public:
+		Ref<GDScript> resolve_script(const String &, const String &, bool &r_local, Error &r_status) override {
+			r_local = false;
+			r_status = OK;
+			return Ref<GDScript>(memnew(GDScript));
+		}
+		Ref<Resource> resolve_resource(const String &, const String &p_hint, Error &r_status) override {
+			r_status = OK;
+			if (p_hint == "Script") {
+				return Ref<GDScript>(memnew(GDScript));
+			}
+			return Ref<Resource>(memnew(Resource));
+		}
+	} offline;
+	Ref<GDScript> script;
+	script.instantiate();
+	HeaderInfo header;
+	LoadContext context(p_buffer, &offline, r_error);
+	context.inspect_into(r_records);
+	Error error = context.read_header_and_flags(header);
+	if (error == OK) {
+		error = context.prepare_payload(header);
+	}
+	if (error == OK) {
+		error = context.read_string_table_section();
+	}
+	if (error == OK) {
+		error = context.read_dependencies_section();
+	}
+	if (error == OK) {
+		error = context.read_skeleton_section(script, p_path, false);
+	}
+	return error == OK ? context.read_class_bodies_and_verify(r_error) : error;
+}
+#endif
 
 Error GDScriptBytecodeLoader::initialize_static_data(const Ref<GDScript> &p_script) {
 	ERR_FAIL_COND_V(p_script.is_null(), ERR_INVALID_PARAMETER);

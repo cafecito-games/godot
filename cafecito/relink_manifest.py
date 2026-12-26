@@ -235,6 +235,21 @@ def write_relink_manifest(target, source, env) -> None:
         },
     }
 
+    if (
+        manifest["platform"] == "linuxbsd"
+        and manifest["arch"] == "x86_64"
+        and manifest["target"] in ("editor", "template_release")
+    ):
+        import subprocess
+
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
+        manifest["gdscript_aot"] = {"abi": 1, "schema": 1, "engine": revision}
+        manifest["headers"].extend([
+            "modules/gdscript/aot/gdscript_native.h",
+            "modules/gdscript/aot/schema.json",
+            "modules/gdscript/aot/fixture.json",
+        ])
+
     manifest_path = Path(f"{target_path}.relink.json")
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 

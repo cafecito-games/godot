@@ -1,0 +1,86 @@
+/**************************************************************************/
+/*  gdscript_native.h                                                     */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include <cstdint>
+#include <initializer_list>
+
+// This is an in-process interface between matching engine and kit builds.
+// Slots are borrowed for the current call. The engine owns every Variant.
+namespace GDScriptNative {
+inline constexpr uint32_t ABI = 1;
+inline constexpr uint32_t FORMAT = 0x10001;
+using Slot = uint32_t;
+using Args = std::initializer_list<Slot>;
+inline constexpr Slot MEMBER = 0x80000000u;
+inline constexpr Slot NIL = 2;
+
+class Frame {
+	void *state;
+
+public:
+	explicit Frame(void *p_state) : state(p_state) {}
+	bool literal(Slot p_dst, const uint8_t *p_data, uint32_t p_size);
+	bool local_class(Slot p_dst, const char *p_name);
+	bool assign(Slot p_dst, Slot p_src, int32_t p_convert = -1);
+	bool boolean(Slot p_dst, bool p_value);
+	bool truth(Slot p_src) const;
+	bool shared(Slot p_src) const;
+	bool test(Slot p_dst, Slot p_src, uint32_t p_type);
+	bool evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right = NIL);
+	bool get(Slot p_dst, Slot p_base, Slot p_index);
+	bool set(Slot p_base, Slot p_index, Slot p_value);
+	bool get_named(Slot p_dst, Slot p_base, const char *p_name);
+	bool set_named(Slot p_base, const char *p_name, Slot p_src);
+	bool call(Slot p_dst, Slot p_base, const char *p_method, Args p_args);
+	bool utility(Slot p_dst, const char *p_name, Args p_args);
+	bool construct(Slot p_dst, uint32_t p_type, Args p_args);
+	bool array(Slot p_dst, uint32_t p_type, Args p_args);
+	bool dictionary(Slot p_dst, uint32_t p_key, uint32_t p_value, Args p_args);
+	bool iterate(Slot p_value, Slot p_container, Slot p_counter, bool p_first, bool &r_more);
+	bool finish(Slot p_value, int32_t p_convert = -1);
+};
+
+using Entry = bool (*)(Frame &, uint32_t);
+struct Binding {
+	const char *id;
+	const char *signature;
+	uint32_t slots;
+	Entry entry;
+};
+struct Registry {
+	uint32_t abi;
+	const char *build;
+	uint32_t count;
+	const Binding *bindings;
+};
+bool install(const Registry &p_registry);
+} // namespace GDScriptNative

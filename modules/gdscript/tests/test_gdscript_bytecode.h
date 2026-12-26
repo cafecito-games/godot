@@ -59,6 +59,12 @@
 
 class GDScriptBytecodeTestAccessor {
 public:
+	static void set_native(GDScriptFunction *p_function, const GDScriptNative::Binding *p_binding) {
+		p_function->native_entry = p_binding;
+	}
+	static void prepare_native(GDScriptFunction *p_function) {
+		p_function->prepare_vm_frame_metadata();
+	}
 	static Vector<int> &mutable_code(GDScriptFunction *p_function) { return p_function->code; }
 	static int &mutable_code_size(GDScriptFunction *p_function) { return p_function->_code_size; }
 	static int *&mutable_code_ptr(GDScriptFunction *p_function) { return p_function->_code_ptr; }
@@ -310,6 +316,34 @@ static size_t find_section_offset(const Vector<uint8_t> &p_buffer, GDScriptBytec
 }
 
 TEST_SUITE("[Modules][GDScript][Bytecode]") {
+	TEST_CASE("Native scalar entry shares VM argument checks and rejects a retained body") {
+		Ref<GDScript> script = compile_source("extends RefCounted\nstatic func twice(x: int) -> int:\n\treturn x + x\nstatic func run() -> int:\n\treturn twice(7)\n");
+		GDScriptFunction *fn = script->get_member_functions()["twice"];
+		static const GDScriptNative::Binding binding = { "test", "scalar", 5, [](GDScriptNative::Frame &p_frame, uint32_t) {
+			return p_frame.evaluate(4, Variant::OP_ADD, 3, 3) && p_frame.finish(4);
+		} };
+		GDScriptBytecodeTestAccessor::set_native(fn, &binding);
+		CHECK(GDScriptBytecodeVerifier::verify_function(fn, script.ptr()) != OK);
+		GDScriptBytecodeTestAccessor::mutable_code(fn).clear();
+		GDScriptBytecodeTestAccessor::mutable_code_ptr(fn) = nullptr;
+		GDScriptBytecodeTestAccessor::mutable_code_size(fn) = 0;
+		GDScriptBytecodeTestAccessor::mutable_stack_size(fn) = 5;
+		GDScriptBytecodeTestAccessor::mutable_temporary_slots(fn).clear();
+		GDScriptBytecodeTestAccessor::prepare_native(fn);
+		REQUIRE(GDScriptBytecodeVerifier::verify_function(fn, script.ptr()) == OK);
+		Callable::CallError error;
+		for (int i = 0; i < 32; i++) {
+			CHECK(int(script->get_member_functions()["run"]->call(nullptr, nullptr, 0, error)) == 14);
+			CHECK(error.error == Callable::CallError::CALL_OK);
+		}
+		fn->call(nullptr, nullptr, 0, error);
+		CHECK(error.error == Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS);
+		Variant arg = Vector2(1, 2);
+		const Variant *args[] = { &arg };
+		fn->call(nullptr, args, 1, error);
+		CHECK(error.error == Callable::CallError::CALL_ERROR_INVALID_ARGUMENT);
+	}
+
 	TEST_CASE("Private bytecode profiles round-trip and reject mismatched headers") {
 		Ref<GDScript> script = compile_source("extends RefCounted\nfunc ping() -> int:\n\treturn 42\n");
 		const Vector<uint8_t> plain = export_script_bytes(script);

@@ -419,6 +419,15 @@ Error GDScriptBytecodeVerifier::verify_function(
 	if (p_function->_default_arg_count < 0 || p_function->_default_arg_count > p_function->_argument_count) {
 		return Impl::fail_verify(r_error_message, vformat("Function \"%s\" optional_arg_count %d out of range [0, %d].", String(p_function->name), p_function->_default_arg_count, p_function->_argument_count));
 	}
+	if (p_function->native_entry) {
+		if (has_vararg || p_lambda_depth || !p_function->code.is_empty() || p_function->_code_ptr || p_function->_code_size ||
+				!p_function->temporary_slots.is_empty() || !p_function->default_arguments.is_empty() || p_function->_default_arg_ptr ||
+				!p_function->constants.is_empty() || !p_function->global_names.is_empty() || !p_function->lambdas.is_empty() ||
+				p_function->method_info.default_arguments.size() != p_function->_default_arg_count) {
+			return Impl::fail_verify(r_error_message, "Invalid mixed native and bytecode record.");
+		}
+		return OK;
+	}
 	const int expected_default_jumps = p_function->_default_arg_count == 0 ? 0 : (p_function->_default_arg_count + 1);
 	if (p_function->default_arguments.size() != expected_default_jumps) {
 		return Impl::fail_verify(r_error_message, vformat("Function \"%s\" default_arguments size %d does not match expected %d.", String(p_function->name), p_function->default_arguments.size(), expected_default_jumps));

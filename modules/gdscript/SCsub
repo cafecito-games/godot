@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 from misc.utility.scons_hints import *
 
+import gdscript_aot_builder
 import gdscript_bytecode_abi_builder
 
 Import("env")
@@ -23,7 +24,15 @@ env_gdscript.CommandNoCache(
     env.Run(gdscript_bytecode_abi_builder.make_gdscript_bytecode_abi_header),
 )
 
+if env.editor_build:
+    env_gdscript.CommandNoCache(
+        "gdscript_aot_capture.gen.inc",
+        ["gdscript_codegen.h", "gdscript_aot_builder.py"],
+        env.Run(gdscript_aot_builder.make_capture),
+    )
+
 runtime_sources = [
+    "gdscript_aot.cpp",
     "gdscript.cpp",
     "gdscript_bytecode_loader.cpp",
     "gdscript_bytecode_verifier.cpp",
@@ -83,6 +92,7 @@ else:
     env_gdscript.add_source_files(env.modules_sources, runtime_sources + frontend_sources)
 
 if env.editor_build:
+    env_gdscript.add_source_files(env.modules_sources, "gdscript_aot_export.cpp")
     env_gdscript.add_source_files(env.modules_sources, "./editor/*.cpp")
 
     SConscript("editor/script_templates/SCsub")

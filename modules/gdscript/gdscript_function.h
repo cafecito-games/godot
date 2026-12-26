@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include "aot/gdscript_native.h"
+
 #include "gdscript_bytecode_format.h"
 #include "gdscript_utility_functions.h"
 
@@ -342,6 +344,7 @@ private:
 	int _methods_count = 0;
 	int _lambdas_count = 0;
 
+	const GDScriptNative::Binding *native_entry = nullptr;
 	int *_code_ptr = nullptr;
 	const int *_default_arg_ptr = nullptr;
 	mutable Variant *_constants_ptr = nullptr;
@@ -662,6 +665,7 @@ public:
 	static void debug_set_vm_alloca_bytes_in_use_for_test(uint32_t p_bytes);
 #endif
 
+	int get_constant_count() const { return constants.size(); }
 	Variant get_constant(int p_idx) const;
 	StringName get_global_name(int p_idx) const;
 

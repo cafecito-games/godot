@@ -473,6 +473,7 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 	void optimize_bytecode();
 
 public:
+	int temporary_count() const { return temporaries.size(); }
 	virtual uint32_t add_parameter(const StringName &p_name, bool p_is_optional, const GDScriptDataType &p_type) override;
 	virtual uint32_t add_local(const StringName &p_name, const GDScriptDataType &p_type) override;
 	virtual uint32_t add_local_constant(const StringName &p_name, const Variant &p_constant) override;

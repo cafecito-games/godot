@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "gdscript.h"
+#include "gdscript_aot.h"
 #include "gdscript_function.h"
 #include "gdscript_lambda_callable.h"
 
@@ -1073,7 +1074,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 
 	OPCODES_TABLE;
 
-	if (!func->_code_ptr) {
+	if (!func->_code_ptr && !func->native_entry) {
 		return func->_get_default_variant_for_data_type(func->return_type);
 	}
 
@@ -1394,6 +1395,18 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	bool awaited = false;
 	Variant *variant_addresses[ADDR_TYPE_MAX] = { stack, func->_constants_ptr, p_instance ? p_instance->members.ptrw() : nullptr };
 
+	// A native record always has a null code pointer. All inline pushes require
+	// bytecode, so direct and cached calls share argument validation and cleanup.
+	if (unlikely(func->native_entry != nullptr)) {
+		if (!GDScriptAOT::invoke(*func->native_entry, func, stack, p_instance ? p_instance->members.ptrw() : nullptr, p_instance ? p_instance->members.size() : 0, defarg, retvalue, r_err)) {
+			if (r_err.error == Callable::CallError::CALL_OK) {
+				r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+			}
+			retvalue = func->_get_default_variant_for_data_type(func->return_type);
+			ERR_PRINT("Native script call failed: " + String(func->name));
+		}
+		goto native_done;
+	}
 #ifdef DEBUG_ENABLED
 	OPCODE_WHILE(ip < func->_code_size) {
 		int last_opcode = code_ptr[ip];
@@ -5829,6 +5842,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 	}
 
 	OPCODES_OUT
+native_done:
 #ifdef DEBUG_ENABLED
 	if (GDScriptLanguage::get_singleton()->profiling) {
 		uint64_t time_taken = OS::get_singleton()->get_ticks_usec() - function_start_time;

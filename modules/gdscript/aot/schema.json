@@ -1,0 +1,365 @@
+{
+  "version": 1,
+  "abi": 1,
+  "format": 65537,
+  "section": ".gdscript_aot",
+  "address": [
+    "self",
+    "class",
+    "member",
+    "constant",
+    "local",
+    "parameter",
+    "temp",
+    "nil"
+  ],
+  "types": [
+    "NIL",
+    "BOOL",
+    "INT",
+    "FLOAT",
+    "STRING",
+    "VECTOR2",
+    "VECTOR2I",
+    "RECT2",
+    "RECT2I",
+    "VECTOR3",
+    "VECTOR3I",
+    "TRANSFORM2D",
+    "VECTOR4",
+    "VECTOR4I",
+    "PLANE",
+    "QUATERNION",
+    "AABB",
+    "BASIS",
+    "TRANSFORM3D",
+    "PROJECTION",
+    "COLOR",
+    "STRING_NAME",
+    "NODE_PATH",
+    "RID",
+    "OBJECT",
+    "CALLABLE",
+    "SIGNAL",
+    "DICTIONARY",
+    "ARRAY",
+    "PACKED_BYTE_ARRAY",
+    "PACKED_INT32_ARRAY",
+    "PACKED_INT64_ARRAY",
+    "PACKED_FLOAT32_ARRAY",
+    "PACKED_FLOAT64_ARRAY",
+    "PACKED_STRING_ARRAY",
+    "PACKED_VECTOR2_ARRAY",
+    "PACKED_VECTOR3_ARRAY",
+    "PACKED_COLOR_ARRAY",
+    "PACKED_VECTOR4_ARRAY"
+  ],
+  "operators": [
+    "OP_EQUAL",
+    "OP_NOT_EQUAL",
+    "OP_LESS",
+    "OP_LESS_EQUAL",
+    "OP_GREATER",
+    "OP_GREATER_EQUAL",
+    "OP_ADD",
+    "OP_SUBTRACT",
+    "OP_MULTIPLY",
+    "OP_DIVIDE",
+    "OP_NEGATE",
+    "OP_POSITIVE",
+    "OP_MODULE",
+    "OP_POWER",
+    "OP_SHIFT_LEFT",
+    "OP_SHIFT_RIGHT",
+    "OP_BIT_AND",
+    "OP_BIT_OR",
+    "OP_BIT_XOR",
+    "OP_BIT_NEGATE",
+    "OP_AND",
+    "OP_OR",
+    "OP_XOR",
+    "OP_NOT",
+    "OP_IN"
+  ],
+  "operations": {
+    "write_type_adjust": [
+      "address",
+      "builtin"
+    ],
+    "write_unary_operator": [
+      "address",
+      "operator",
+      "address"
+    ],
+    "write_binary_operator": [
+      "address",
+      "operator",
+      "address",
+      "address"
+    ],
+    "write_type_test": [
+      "address",
+      "address",
+      "type"
+    ],
+    "write_and_left_operand": [
+      "address"
+    ],
+    "write_and_right_operand": [
+      "address"
+    ],
+    "write_end_and": [
+      "address"
+    ],
+    "write_or_left_operand": [
+      "address"
+    ],
+    "write_or_right_operand": [
+      "address"
+    ],
+    "write_end_or": [
+      "address"
+    ],
+    "write_start_ternary": [
+      "address"
+    ],
+    "write_ternary_condition": [
+      "address"
+    ],
+    "write_ternary_true_expr": [
+      "address"
+    ],
+    "write_ternary_false_expr": [
+      "address"
+    ],
+    "write_end_ternary": [],
+    "write_set": [
+      "address",
+      "address",
+      "address"
+    ],
+    "write_get": [
+      "address",
+      "address",
+      "address"
+    ],
+    "write_set_named": [
+      "address",
+      "name",
+      "address"
+    ],
+    "write_get_named": [
+      "address",
+      "name",
+      "address"
+    ],
+    "write_set_member": [
+      "address",
+      "name"
+    ],
+    "write_get_member": [
+      "address",
+      "name"
+    ],
+    "write_set_static_variable": [
+      "address",
+      "address",
+      "int"
+    ],
+    "write_get_static_variable": [
+      "address",
+      "address",
+      "int"
+    ],
+    "write_assign": [
+      "address",
+      "address"
+    ],
+    "write_assign_with_conversion": [
+      "address",
+      "address"
+    ],
+    "write_assign_null": [
+      "address"
+    ],
+    "write_assign_true": [
+      "address"
+    ],
+    "write_assign_false": [
+      "address"
+    ],
+    "write_assign_default_parameter": [
+      "address",
+      "address",
+      "bool"
+    ],
+    "write_store_named_global": [
+      "address",
+      "name"
+    ],
+    "write_cast": [
+      "address",
+      "address",
+      "type"
+    ],
+    "write_call": [
+      "address",
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_super_call": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_async": [
+      "address",
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_utility": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_gdscript_utility": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_builtin_type": [
+      "address",
+      "address",
+      "builtin",
+      "name",
+      "addresses"
+    ],
+    "write_call_builtin_type_static": [
+      "address",
+      "builtin",
+      "name",
+      "addresses"
+    ],
+    "write_call_native_static": [
+      "address",
+      "name",
+      "name",
+      "addresses"
+    ],
+    "write_call_native_static_validated": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_method_bind": [
+      "address",
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_method_bind_validated": [
+      "address",
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_self": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_self_async": [
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_call_script_function": [
+      "address",
+      "address",
+      "name",
+      "addresses"
+    ],
+    "write_lambda": [
+      "address",
+      "name",
+      "addresses",
+      "bool"
+    ],
+    "write_construct": [
+      "address",
+      "builtin",
+      "addresses"
+    ],
+    "write_construct_array": [
+      "address",
+      "addresses"
+    ],
+    "write_construct_typed_array": [
+      "address",
+      "type",
+      "addresses"
+    ],
+    "write_construct_dictionary": [
+      "address",
+      "addresses"
+    ],
+    "write_construct_typed_dictionary": [
+      "address",
+      "type",
+      "type",
+      "addresses"
+    ],
+    "write_await": [
+      "address",
+      "address"
+    ],
+    "write_if": [
+      "address"
+    ],
+    "write_else": [],
+    "write_endif": [],
+    "write_jump_if_shared": [
+      "address"
+    ],
+    "write_end_jump_if_shared": [],
+    "start_for": [
+      "type",
+      "type",
+      "bool"
+    ],
+    "write_for_list_assignment": [
+      "address"
+    ],
+    "write_for_range_assignment": [
+      "address",
+      "address",
+      "address"
+    ],
+    "write_for": [
+      "address",
+      "bool",
+      "bool"
+    ],
+    "write_endfor": [
+      "bool"
+    ],
+    "start_while_condition": [],
+    "write_while": [
+      "address"
+    ],
+    "write_endwhile": [],
+    "write_break": [],
+    "write_continue": [],
+    "write_breakpoint": [],
+    "write_return": [
+      "address",
+      "bool"
+    ],
+    "write_assert": [
+      "address",
+      "address"
+    ]
+  }
+}
