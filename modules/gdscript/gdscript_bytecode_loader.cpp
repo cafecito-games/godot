@@ -191,10 +191,12 @@ class BytecodeReader {
 
 public:
 	BytecodeReader(const Vector<uint8_t> &p_buffer, String *r_error_message) :
-			data(p_buffer.ptr()),
-			size(static_cast<size_t>(p_buffer.size())),
-			offset(0),
-			budget(static_cast<size_t>(p_buffer.size())),
+			BytecodeReader(p_buffer.ptr(), p_buffer.size(), r_error_message) {}
+
+	BytecodeReader(const uint8_t *p_bytes, size_t p_size, String *r_error_message) :
+			data(p_bytes),
+			size(p_size),
+			budget(p_size),
 			error_message(r_error_message) {}
 
 	void reset(const Vector<uint8_t> &p_buffer) {
@@ -1275,11 +1277,10 @@ class GDScriptBytecodeLoader::LoadContext {
 	Error bind_literals(GDScriptFunction *p_fn) {
 		const GDScriptNative::Binding &binding = *p_fn->native_entry;
 		if (binding.literal_bytes) {
-			Vector<uint8_t> buffer;
-			buffer.resize(binding.literal_bytes);
-			memcpy(buffer.ptrw(), binding.literals, binding.literal_bytes);
+			// The registered read-only table outlives every call. Keep the same
+			// bounded decoder without allocating a second copy per function.
 			String message;
-			LoadContext data(buffer, resolver, &message);
+			LoadContext data(binding, resolver, &message);
 			data.local_classes = local_classes;
 			if (data.read_string_table_section() != OK ||
 					data.reader.check_wire_count(binding.constant_count, 1, sizeof(Variant), "native constants") != OK) {
@@ -2390,6 +2391,9 @@ class GDScriptBytecodeLoader::LoadContext {
 	}
 
 public:
+	LoadContext(const GDScriptNative::Binding &p_binding, GDScriptBytecodeExternalResolver *p_resolver, String *r_error_message) :
+			reader(reinterpret_cast<const uint8_t *>(p_binding.literals), p_binding.literal_bytes, r_error_message), resolver(p_resolver) {}
+
 	LoadContext(const Vector<uint8_t> &p_buffer, GDScriptBytecodeExternalResolver *p_resolver, String *r_error_message) :
 			reader(p_buffer, r_error_message), resolver(p_resolver) {}
 

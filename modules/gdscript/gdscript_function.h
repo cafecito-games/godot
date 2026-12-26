@@ -345,7 +345,6 @@ private:
 	int _methods_count = 0;
 	int _lambdas_count = 0;
 
-	Vector<GDScriptDataType> native_types;
 	const GDScriptNative::Binding *native_entry = nullptr;
 	int *_code_ptr = nullptr;
 	const int *_default_arg_ptr = nullptr;
@@ -612,6 +611,9 @@ private:
 		HashMap<String, NativeProfile> last_native_calls;
 	} profile;
 #endif
+
+	// Keep bind-time native type metadata out of the bytecode dispatch fields.
+	Vector<GDScriptDataType> native_types;
 
 	String _get_call_error(const String &p_where, const Variant **p_argptrs, int p_argcount, const Variant &p_ret, const Callable::CallError &p_err) const;
 	String _get_callable_call_error(const String &p_where, const Callable &p_callable, const Variant **p_argptrs, int p_argcount, const Variant &p_ret, const Callable::CallError &p_err) const;

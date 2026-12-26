@@ -1468,7 +1468,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			*cold_state.active_ret_slot = state_variant;
 		}
 
-		Callable callback = func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), "_signal_callback").bind(state_variant);
+		Callable callback = func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), SNAME("_signal_callback")).bind(state_variant);
 		Error err = sig.connect(callback, Object::CONNECT_ONE_SHOT);
 		if (err != OK) {
 #ifdef DEBUG_ENABLED

@@ -239,7 +239,7 @@ void GDScript::_prepare_instantiation_cache() {
 		GDScript *current_script = hierarchy[class_index];
 		GDScriptFunction *initializer = current_script->implicit_initializer;
 		if (current_script->valid && initializer && initializer->native_entry && initializer->native_entry->template_safe) {
-			// Only generated scalar member defaults are eligible. Never cache an
+			// Only generated value-type member defaults are eligible. Never cache an
 			// object, mutable collection, user call, or other observable effect.
 			Variant stack[GDScriptFunction::FIXED_ADDRESSES_MAX];
 			Callable::CallError error;

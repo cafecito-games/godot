@@ -152,16 +152,24 @@ Error collect_function(const GDScriptFunction *fn, const String &key) {
 	data["constant_count"] = fn->get_constant_count();
 	Dictionary integers;
 	Dictionary booleans;
+	Dictionary float_bits;
 	for (int i = 0; i < fn->get_constant_count(); i++) {
 		const Variant value = fn->get_constant(i);
 		if (value.get_type() == Variant::INT) {
 			integers[itos(i)] = itos(int64_t(value));
+		} else if (value.get_type() == Variant::FLOAT) {
+			// Preserve the exact double, including signed zero, across JSON.
+			const double number = value;
+			uint64_t bits;
+			memcpy(&bits, &number, sizeof(bits));
+			float_bits[itos(i)] = String::num_uint64(bits);
 		} else if (value.get_type() == Variant::BOOL) {
 			booleans[itos(i)] = bool(value);
 		}
 	}
 	data["integers"] = integers;
 	data["booleans"] = booleans;
+	data["float_bits"] = float_bits;
 	data["id"] = (key + "\n" + JSON::stringify(data, "", true)).sha256_text();
 	plan->inventory[key] = data;
 	const Dictionary entries = plan->selection.get("entries", Dictionary());
