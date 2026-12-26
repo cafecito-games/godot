@@ -1,0 +1,20 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_grid_pathfinding = env_modules.Clone()
+env_grid_pathfinding.add_source_files(env.modules_sources, "*.cpp")
+
+if env["tests"]:
+    import grid_pathfinding_builders
+
+    # The parity fixture is embedded rather than read at runtime, so the test
+    # has no dependency on the working directory or on data shipped beside the
+    # binary, and runs the same on a cross-compiled target as it does here.
+    env_grid_pathfinding.CommandNoCache(
+        "tests/astar_parity_fixture.gen.h",
+        ["tests/data/astar_parity.json", "grid_pathfinding_builders.py"],
+        env.Run(grid_pathfinding_builders.make_parity_fixture_header),
+    )
