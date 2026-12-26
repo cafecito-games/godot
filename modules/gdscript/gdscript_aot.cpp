@@ -338,7 +338,7 @@ bool Frame::resumed(Slot p_dst) {
 	if (!ctx.suspension.previous) {
 		return false;
 	}
-	ctx.target(p_dst) = ctx.suspension.previous->result;
+	VariantInternal::assign_safe_fast(&ctx.target(p_dst), &ctx.suspension.previous->result);
 	return ctx.valid;
 }
 
@@ -346,7 +346,8 @@ bool Frame::suspend(Slot p_dst, Slot p_src, uint32_t p_resume) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	const Variant &source = ctx.slot(p_src);
 	if (source.get_type() == Variant::SIGNAL) {
-		ctx.result = source;
+		VariantInternal::initialize(&ctx.result, Variant::SIGNAL);
+		*VariantInternal::get_signal(&ctx.result) = *VariantInternal::get_signal(&source);
 	} else {
 		if (source.get_type() == Variant::OBJECT) {
 			bool freed = false;
@@ -686,6 +687,21 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 	if (p_operator == Variant::OP_NOT && left.get_type() == Variant::BOOL) {
 		return boolean(p_dst, !*VariantInternal::get_bool(&left));
 	}
+	if (p_operator == Variant::OP_MULTIPLY && left.get_type() == Variant::TRANSFORM2D) {
+		const Transform2D &xform = *VariantInternal::get_transform2d(&left);
+		if (right.get_type() == Variant::RECT2) {
+			ctx.target(p_dst) = xform.xform(*VariantInternal::get_rect2(&right));
+			return ctx.valid;
+		}
+		if (right.get_type() == Variant::VECTOR2) {
+			ctx.target(p_dst) = xform.xform(*VariantInternal::get_vector2(&right));
+			return ctx.valid;
+		}
+	}
+	if (p_operator == Variant::OP_MULTIPLY && left.get_type() == Variant::VECTOR2 && right.get_type() == Variant::FLOAT) {
+		ctx.target(p_dst) = *VariantInternal::get_vector2(&left) * *VariantInternal::get_float(&right);
+		return ctx.valid;
+	}
 	if (left.get_type() == right.get_type()) {
 		if (left.get_type() == Variant::INT) {
 			const int64_t a = *VariantInternal::get_int(&left);
@@ -928,6 +944,22 @@ bool Frame::get_named(Slot p_dst, Slot p_base, uint32_t p_name) {
 	bool valid = false;
 	const Variant &base = ctx.slot(p_base);
 	const StringName &name = ctx.name(p_name);
+	if (base.get_type() == Variant::VECTOR2 && (name == SNAME("x") || name == SNAME("y"))) {
+		const Vector2 &v = *VariantInternal::get_vector2(&base);
+		const double component = name == SNAME("x") ? v.x : v.y;
+		Variant &dst = ctx.target(p_dst);
+		if (dst.get_type() != Variant::FLOAT) {
+			VariantInternal::initialize(&dst, Variant::FLOAT);
+		}
+		*VariantInternal::get_float(&dst) = component;
+		return ctx.valid;
+	}
+	if (base.get_type() == Variant::RECT2 && (name == SNAME("position") || name == SNAME("size"))) {
+		const Rect2 &box = *VariantInternal::get_rect2(&base);
+		const Vector2 result = name == SNAME("position") ? box.position : box.size;
+		ctx.target(p_dst) = result;
+		return ctx.valid;
+	}
 	if (base.get_type() == Variant::VECTOR2I) {
 		if (name == SNAME("x")) {
 			return assign_int(p_dst, VariantInternal::get_vector2i(&base)->x);
@@ -1221,10 +1253,20 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 	if (base.get_type() == Variant::STRING && !p_args.size() && method == SNAME("is_empty")) {
 		return boolean(p_dst, VariantInternal::get_string(&base)->is_empty());
 	}
+	if (base.get_type() == Variant::VECTOR2 && p_args.size() == 0 && method == SNAME("round")) {
+		ctx.target(p_dst) = VariantInternal::get_vector2(&base)->round();
+		return ctx.valid;
+	}
 	if (base.get_type() == Variant::RECT2) {
 		const Rect2 &rect = *VariantInternal::get_rect2(&base);
 		if (p_args.size() == 0 && method == SNAME("has_area")) {
 			return boolean(p_dst, rect.has_area());
+		}
+		if (p_args.size() == 1 && method == SNAME("intersects")) {
+			const Variant &other = ctx.slot(*p_args.begin());
+			if (other.get_type() == Variant::RECT2) {
+				return boolean(p_dst, rect.intersects(*VariantInternal::get_rect2(&other)));
+			}
 		}
 		if (p_args.size() == 1 && method == SNAME("intersection")) {
 			const Variant &other = ctx.slot(*p_args.begin());
@@ -1416,6 +1458,15 @@ bool Frame::construct(Slot p_dst, uint32_t p_type, Args p_args) {
 			Variant &dst = ctx.target(p_dst);
 			VariantInternal::initialize(&dst, Variant::FLOAT);
 			*VariantInternal::get_float(&dst) = double(number);
+			return ctx.valid;
+		}
+	}
+	if (p_type == Variant::VECTOR2 && p_args.size() == 2) {
+		const Variant &x = ctx.slot(p_args.begin()[0]);
+		const Variant &y = ctx.slot(p_args.begin()[1]);
+		if ((x.get_type() == Variant::FLOAT || x.get_type() == Variant::INT) && (y.get_type() == Variant::FLOAT || y.get_type() == Variant::INT)) {
+			const Vector2 result((double)x, (double)y);
+			ctx.target(p_dst) = result;
 			return ctx.valid;
 		}
 	}

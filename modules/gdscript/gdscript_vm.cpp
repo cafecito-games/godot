@@ -245,8 +245,7 @@ struct GDScriptFunction::VMThreadState {
 		if (unlikely(
 					target_function->_code_ptr == nullptr ||
 					target_function->is_vararg() ||
-					call_argc > target_function->_argument_count ||
-					call_argc < target_function->_argument_count - target_function->_default_arg_count ||
+					uint32_t(target_function->_argument_count - call_argc) > uint32_t(target_function->_default_arg_count) ||
 					call_depth >= GDScriptFunction::MAX_CALL_DEPTH ||
 					inline_frame_top >= static_cast<uint32_t>(GDScriptFunction::MAX_CALL_DEPTH) ||
 					callee_frame_bytes > VM_SINGLE_FRAME_ALLOCA_LIMIT ||
@@ -1092,6 +1091,13 @@ static _NO_INLINE_ void _create_self_lambda_into(Variant *p_destination, GDScrip
 }
 
 Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state) {
+#ifndef DEBUG_ENABLED
+	// External synchronous calls can use the same exact-argument prologue
+	// as script calls. Resumes still enter through the saved frame.
+	if (native_entry && native_entry->synchronous && !p_state) {
+		return _call_nested(p_instance, p_args, p_argcount, r_err);
+	}
+#endif
 	return _call_vm(this, p_instance, p_args, p_argcount, r_err, p_state);
 }
 
@@ -1452,7 +1458,8 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			if (suspended_func->native_entry) {
 				// The generated continuation has already returned its signal.
 				// Only the saved frame can access these slots from now on.
-				memnew_placement(slots + i, Variant(std::move(suspended_stack[i])));
+				memnew_placement(slots + i, Variant);
+				VariantInternal::assign_move_fast(slots + i, suspended_stack[i]);
 			} else {
 				VariantInternal::construct_copy_fast(slots + i, suspended_stack + i);
 			}
@@ -3488,8 +3495,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 					const bool can_inline_push = likely(
 							cached_gdscript_func->_code_ptr != nullptr &&
 							!cached_gdscript_func->is_vararg() &&
-							argc <= cached_gdscript_func->_argument_count &&
-							argc >= cached_gdscript_func->_argument_count - cached_gdscript_func->_default_arg_count &&
+							uint32_t(cached_gdscript_func->_argument_count - argc) <= uint32_t(cached_gdscript_func->_default_arg_count) &&
 							vm_state.call_depth < MAX_CALL_DEPTH &&
 							vm_state.inline_frame_top < static_cast<uint32_t>(MAX_CALL_DEPTH) &&
 							callee_frame_bytes <= VM_SINGLE_FRAME_ALLOCA_LIMIT &&
@@ -5977,7 +5983,7 @@ native_done:
 
 Variant GDScriptFunction::_call_nested(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err) {
 #ifndef DEBUG_ENABLED
-	// A synchronous native-to-native call needs neither an interpreter
+	// A synchronous native call needs neither an interpreter
 	// dispatch frame nor a continuation. Keep the VM slab, lifetime and
 	// depth limits, and defer conversions to the ordinary call prologue.
 	if (native_entry && native_entry->synchronous && p_argcount == _argument_count && !is_vararg() && _frame_bytes && _frame_bytes <= VM_SINGLE_FRAME_ALLOCA_LIMIT && !GDScriptLanguage::get_singleton()->should_track_call_stack()) {
@@ -5988,10 +5994,10 @@ Variant GDScriptFunction::_call_nested(GDScriptInstance *p_instance, const Varia
 				if (_all_args_fast_check) {
 					const uint8_t expected = _fast_arg_types[i];
 					if (unlikely(expected != Variant::NIL && expected != uint8_t(arg.get_type()))) {
-						return call(p_instance, p_args, p_argcount, r_err);
+						return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
 					}
 				} else if (!argument_types[i].is_type_exact_fast(arg)) {
-					return call(p_instance, p_args, p_argcount, r_err);
+					return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
 				}
 			}
 			VMFrameMemoryGuard memory(state);
@@ -6036,5 +6042,5 @@ Variant GDScriptFunction::_call_nested(GDScriptInstance *p_instance, const Varia
 		}
 	}
 #endif
-	return call(p_instance, p_args, p_argcount, r_err);
+	return _call_vm(this, p_instance, p_args, p_argcount, r_err, nullptr);
 }
