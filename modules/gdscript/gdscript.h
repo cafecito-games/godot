@@ -513,6 +513,7 @@ public:
 };
 
 class GDScriptInstance : public ScriptInstance {
+	friend class GDScriptNative::Frame;
 	friend class GDScript;
 	friend class GDScriptFunction;
 	friend class GDScriptLambdaCallable;

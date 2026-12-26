@@ -36,6 +36,7 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+#include "core/variant/callable_bind.h"
 #include "scene/scene_string_names.h"
 
 #include <atomic>
@@ -43,6 +44,26 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+
+// Keep the ordinary bound state (including its strong reference, comparator
+// and connection introspection). Avoid the object and ClassDB lookups on the
+// one-shot callback when there is no argument packing to perform.
+class GDScriptNativeResume final : public CallableCustomBind {
+	GDScriptFunctionState *state;
+
+public:
+	GDScriptNativeResume(GDScriptFunctionState *p_state, const Variant &p_owner) :
+			CallableCustomBind(Callable(p_state, SNAME("_signal_callback")), { p_owner }), state(p_state) {}
+
+	void call(const Variant **p_arguments, int p_argcount, Variant &r_return, Callable::CallError &r_error) const override {
+		if (p_argcount > 1) {
+			CallableCustomBind::call(p_arguments, p_argcount, r_return, r_error);
+			return;
+		}
+		r_error.error = Callable::CallError::CALL_OK;
+		r_return = p_argcount ? state->resume(*p_arguments[0]) : state->resume();
+	}
+};
 
 struct GDScriptFunction::VMInlineFrame {
 	GDScriptFunction *function = nullptr;
@@ -1441,7 +1462,8 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 			*cold_state.active_ret_slot = state_variant;
 		}
 
-		Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(state_variant), Object::CONNECT_ONE_SHOT);
+		Callable callback = func->native_entry ? Callable(memnew(GDScriptNativeResume(gdfs.ptr(), state_variant))) : Callable(gdfs.ptr(), "_signal_callback").bind(state_variant);
+		Error err = sig.connect(callback, Object::CONNECT_ONE_SHOT);
 		if (err != OK) {
 #ifdef DEBUG_ENABLED
 			err_text = "Error connecting to signal: " + sig.get_name() + " during await.";

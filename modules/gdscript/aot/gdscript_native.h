@@ -50,6 +50,7 @@ struct Int2 {
 
 class Frame {
 	void *state;
+	bool direct_property(Slot p_value, Slot p_base, uint32_t p_name, bool p_write, int64_t **r_integer = nullptr);
 
 public:
 	explicit Frame(void *p_state) : state(p_state) {}
@@ -69,7 +70,18 @@ public:
 	bool finish_vec(Int2 p_value);
 	bool finish_int(int64_t p_value);
 	bool exact_class() const;
+	bool boxed() const;
+	bool load(Slot p_slot, int64_t p_index, bool &r_value) const;
+	bool load(Slot p_slot, int64_t p_index, int64_t &r_value) const;
 	bool assign_int(Slot p_slot, int64_t p_value);
+	bool size(Slot p_base, int64_t &r_value);
+	bool instantiate(Slot p_dst, Slot p_base, uint32_t p_method);
+	bool set_and_get(Slot p_dst, Slot p_base, uint32_t p_name, Slot p_src);
+	bool dispatch(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args);
+	bool bind_integer(Slot p_base, uint32_t p_name, int64_t *&r_value);
+	bool map_get(Slot p_slot, int64_t p_key, int64_t &r_value);
+	bool map_set(Slot p_slot, int64_t p_key, int64_t p_value);
+	bool unpack(Slot p_x, Slot p_y, Slot p_base);
 	bool range(Slot p_value, Slot p_from, Slot p_to, Slot p_step, bool p_first, bool &r_more);
 	bool cast(Slot p_dst, Slot p_src, uint32_t p_type);
 	bool script_utility(Slot p_dst, uint32_t p_name, Args p_args);
@@ -90,7 +102,7 @@ public:
 	bool set(Slot p_base, Slot p_index, Slot p_value);
 	bool get_named(Slot p_dst, Slot p_base, uint32_t p_name);
 	bool set_named(Slot p_base, uint32_t p_name, Slot p_src);
-	bool call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args);
+	bool call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p_emit_signal = false);
 	bool utility(Slot p_dst, uint32_t p_name, Args p_args);
 	bool construct(Slot p_dst, uint32_t p_type, Args p_args);
 	bool array(Slot p_dst, uint32_t p_type, Args p_args);
@@ -111,6 +123,8 @@ struct Binding {
 	uint32_t type_count = 0;
 	const char *const *names = nullptr;
 	uint32_t name_count = 0;
+	bool leaf = false;
+	bool template_safe = false;
 };
 struct Registry {
 	uint32_t abi;

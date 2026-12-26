@@ -30,6 +30,7 @@
 
 #include "gdscript.h"
 
+#include "gdscript_aot.h"
 #include "gdscript_bytecode_format.h"
 #include "gdscript_bytecode_loader.h"
 #include "gdscript_cache.h"
@@ -236,7 +237,18 @@ void GDScript::_prepare_instantiation_cache() {
 	bool can_template = true;
 	for (uint32_t class_index = 0; class_index < hierarchy.size() && can_template; class_index++) {
 		GDScript *current_script = hierarchy[class_index];
-		if (!current_script->valid || current_script->implicit_initializer == nullptr || current_script->implicit_initializer->_code_ptr == nullptr) {
+		GDScriptFunction *initializer = current_script->implicit_initializer;
+		if (current_script->valid && initializer && initializer->native_entry && initializer->native_entry->template_safe) {
+			// Only generated scalar member defaults are eligible. Never cache an
+			// object, mutable collection, user call, or other observable effect.
+			Variant stack[GDScriptFunction::FIXED_ADDRESSES_MAX];
+			Callable::CallError error;
+			Variant result;
+			GDScriptAOT::Suspension suspension{ nullptr };
+			can_template = initializer->_stack_size == GDScriptFunction::FIXED_ADDRESSES_MAX && GDScriptAOT::invoke(*initializer->native_entry, initializer, stack, template_write, member_count, 0, suspension, result, error);
+			continue;
+		}
+		if (!current_script->valid || initializer == nullptr || initializer->_code_ptr == nullptr) {
 			can_template = false;
 			break;
 		}
