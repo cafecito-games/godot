@@ -57,6 +57,7 @@ struct NativeCall {
 	const GDScriptNative::Binding &binding;
 	GDScriptAOT::Suspension &suspension;
 	bool valid = true;
+	bool type_error = false;
 
 	const StringName &name(uint32_t p_index) {
 		if (unlikely(p_index >= binding.name_count)) {
@@ -107,7 +108,11 @@ struct NativeCall {
 
 	bool convert(Variant &r_dst, const Variant &p_src, int32_t p_type) {
 		if (p_type >= 256) {
-			if (!type(p_type).is_type(p_src)) {
+			// Release ASSIGN_TYPED_NATIVE and ASSIGN_TYPED_SCRIPT copy the value.
+			// Typed container constraints still terminate the current function.
+			const GDScriptDataType target_type = type(p_type);
+			if (target_type.kind == GDScriptDataType::BUILTIN && !target_type.is_type(p_src)) {
+				type_error = true;
 				return false;
 			}
 			VariantInternal::assign_fast(&r_dst, &p_src);
@@ -116,10 +121,8 @@ struct NativeCall {
 		} else {
 			const Variant *arg = &p_src;
 			Variant converted;
-			Variant::construct(Variant::Type(p_type), converted, &arg, 1, error);
-			if (error.error != Callable::CallError::CALL_OK) {
-				return false;
-			}
+			Callable::CallError conversion_error;
+			Variant::construct(Variant::Type(p_type), converted, &arg, 1, conversion_error);
 			r_dst = converted;
 		}
 		return valid;
@@ -219,7 +222,12 @@ const GDScriptNative::Binding *GDScriptAOT::resolve(const String &p_build, const
 bool GDScriptAOT::invoke(const GDScriptNative::Binding &p_native, GDScriptFunction *p_function, Variant *p_stack, Variant *p_members, uint32_t p_member_count, uint32_t p_missing, Suspension &r_suspension, Variant &r_result, Callable::CallError &r_error) {
 	NativeCall call{ p_function, p_stack, p_members, p_member_count, r_result, r_error, Variant(), p_function->_constants_ptr, p_function->_global_names_ptr, p_function->native_types.ptr(), p_native, r_suspension };
 	GDScriptNative::Frame frame(&call);
-	return p_native.entry(frame, p_missing) && call.valid && r_error.error == Callable::CallError::CALL_OK;
+	const bool completed = p_native.entry(frame, p_missing);
+	if (!completed && call.type_error && call.valid) {
+		r_result = p_function->_get_default_variant_for_data_type(p_function->return_type);
+		return true;
+	}
+	return completed && call.valid && r_error.error == Callable::CallError::CALL_OK;
 }
 
 namespace GDScriptNative {
@@ -270,6 +278,118 @@ bool Frame::read_int(Slot p_slot, int64_t &r_value) const {
 	}
 	r_value = *VariantInternal::get_int(&v);
 	return true;
+}
+
+bool Frame::read_float(Slot p_slot, double &r_value) const {
+	const Variant &v = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (v.get_type() != Variant::FLOAT) {
+		return false;
+	}
+	r_value = *VariantInternal::get_float(&v);
+	return true;
+}
+
+bool Frame::read_bool(Slot p_slot, bool &r_value) const {
+	const Variant &v = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (v.get_type() != Variant::BOOL) {
+		return false;
+	}
+	r_value = *VariantInternal::get_bool(&v);
+	return true;
+}
+
+bool Frame::read_vec(Slot p_slot, Int2 &r_value) const {
+	const Variant &v = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (v.get_type() != Variant::VECTOR2I) {
+		return false;
+	}
+	const Vector2i &vec = *VariantInternal::get_vector2i(&v);
+	r_value = { vec.x, vec.y };
+	return true;
+}
+
+bool Frame::finish_float(double p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	VariantInternal::initialize(&ctx.result, Variant::FLOAT);
+	*VariantInternal::get_float(&ctx.result) = p_value;
+	return ctx.valid;
+}
+
+bool Frame::finish_bool(bool p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	VariantInternal::initialize(&ctx.result, Variant::BOOL);
+	*VariantInternal::get_bool(&ctx.result) = p_value;
+	return ctx.valid;
+}
+
+bool Frame::finish_vec(Int2 p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	ctx.result = Vector2i(p_value.x, p_value.y);
+	return ctx.valid;
+}
+
+static int64_t slot_index(int64_t p_index, int64_t p_size) {
+	return p_index < 0 ? p_index + p_size : p_index;
+}
+
+bool Frame::load(Slot p_slot, int64_t p_index, Int2 &r_value) const {
+	const Variant &base = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (base.get_type() != Variant::ARRAY) {
+		return false;
+	}
+	const Array &array = *VariantInternal::get_array(&base);
+	int64_t index = slot_index(p_index, array.size());
+	if (index < 0 || index >= array.size()) {
+		return false;
+	}
+	const Variant &v = array[index];
+	if (v.get_type() != Variant::VECTOR2I) {
+		return false;
+	}
+	const Vector2i &vec = *VariantInternal::get_vector2i(&v);
+	r_value = { vec.x, vec.y };
+	return true;
+}
+
+bool Frame::load(Slot p_slot, int64_t p_index, double &r_value) const {
+	const Variant &base = static_cast<NativeCall *>(state)->slot(p_slot);
+	if (base.get_type() != Variant::PACKED_FLOAT64_ARRAY) {
+		return false;
+	}
+	const PackedFloat64Array &array = *VariantInternal::get_float64_array(&base);
+	int64_t index = slot_index(p_index, array.size());
+	if (index < 0 || index >= array.size()) {
+		return false;
+	}
+	r_value = array[index];
+	return true;
+}
+
+bool Frame::store(Slot p_slot, int64_t p_index, Int2 p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &base = ctx.target(p_slot);
+	if (base.get_type() != Variant::ARRAY) {
+		return false;
+	}
+	Array &array = *VariantInternal::get_array(&base);
+	int64_t index = slot_index(p_index, array.size());
+	if (index < 0 || index >= array.size() || array.is_read_only()) {
+		return false;
+	}
+	array.set(index, Vector2i(p_value.x, p_value.y));
+	return ctx.valid;
+}
+
+bool Frame::store(Slot p_slot, int64_t p_index, double p_value) {
+	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &base = ctx.target(p_slot);
+	if (base.get_type() != Variant::PACKED_FLOAT64_ARRAY) {
+		return false;
+	}
+	bool valid = false;
+	bool oob = false;
+	base.set_indexed(p_index, p_value, valid, oob);
+	return valid && !oob && ctx.valid;
 }
 
 bool Frame::exact_class() const {
@@ -334,9 +454,87 @@ bool Frame::cast(Slot p_dst, Slot p_src, uint32_t p_type) {
 
 bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	const Variant &left = ctx.slot(p_left);
+	const Variant &right = ctx.slot(p_right);
+	if (p_operator == Variant::OP_NOT && left.get_type() == Variant::BOOL) {
+		return boolean(p_dst, !*VariantInternal::get_bool(&left));
+	}
+	if (left.get_type() == right.get_type()) {
+		if (left.get_type() == Variant::INT) {
+			const int64_t a = *VariantInternal::get_int(&left);
+			const int64_t b = *VariantInternal::get_int(&right);
+			switch (p_operator) {
+				case Variant::OP_ADD:
+					return assign_int(p_dst, int64_t(uint64_t(a) + uint64_t(b)));
+				case Variant::OP_SUBTRACT:
+					return assign_int(p_dst, int64_t(uint64_t(a) - uint64_t(b)));
+				case Variant::OP_MULTIPLY:
+					return assign_int(p_dst, int64_t(uint64_t(a) * uint64_t(b)));
+				case Variant::OP_BIT_AND:
+					return assign_int(p_dst, a & b);
+				case Variant::OP_BIT_OR:
+					return assign_int(p_dst, a | b);
+				case Variant::OP_BIT_XOR:
+					return assign_int(p_dst, a ^ b);
+				case Variant::OP_SHIFT_RIGHT:
+					return uint64_t(b) < 64 && assign_int(p_dst, a >> b);
+				case Variant::OP_SHIFT_LEFT:
+					return uint64_t(b) < 64 && assign_int(p_dst, int64_t(uint64_t(a) << b));
+				case Variant::OP_MODULE:
+					return b && assign_int(p_dst, b == -1 ? 0 : a % b);
+				case Variant::OP_DIVIDE:
+					return b && assign_int(p_dst, b == -1 ? int64_t(0u - uint64_t(a)) : a / b);
+				case Variant::OP_EQUAL:
+					return boolean(p_dst, a == b);
+				case Variant::OP_NOT_EQUAL:
+					return boolean(p_dst, a != b);
+				case Variant::OP_LESS:
+					return boolean(p_dst, a < b);
+				case Variant::OP_LESS_EQUAL:
+					return boolean(p_dst, a <= b);
+				case Variant::OP_GREATER:
+					return boolean(p_dst, a > b);
+				case Variant::OP_GREATER_EQUAL:
+					return boolean(p_dst, a >= b);
+			}
+		} else if (left.get_type() == Variant::VECTOR2I) {
+			const Vector2i a = *VariantInternal::get_vector2i(&left);
+			const Vector2i b = *VariantInternal::get_vector2i(&right);
+			switch (p_operator) {
+				case Variant::OP_EQUAL:
+					return boolean(p_dst, a == b);
+				case Variant::OP_NOT_EQUAL:
+					return boolean(p_dst, a != b);
+				case Variant::OP_ADD:
+					ctx.target(p_dst) = Vector2i(int32_t(uint32_t(a.x) + uint32_t(b.x)), int32_t(uint32_t(a.y) + uint32_t(b.y)));
+					return ctx.valid;
+			}
+		} else if (left.get_type() == Variant::FLOAT) {
+			const double a = *VariantInternal::get_float(&left);
+			const double b = *VariantInternal::get_float(&right);
+			switch (p_operator) {
+				case Variant::OP_LESS:
+					return boolean(p_dst, a < b);
+				case Variant::OP_GREATER:
+					return boolean(p_dst, a > b);
+				case Variant::OP_LESS_EQUAL:
+					return boolean(p_dst, a <= b);
+				case Variant::OP_GREATER_EQUAL:
+					return boolean(p_dst, a >= b);
+				case Variant::OP_ADD:
+				case Variant::OP_SUBTRACT:
+				case Variant::OP_MULTIPLY: {
+					Variant &dst = ctx.target(p_dst);
+					VariantInternal::initialize(&dst, Variant::FLOAT);
+					*VariantInternal::get_float(&dst) = p_operator == Variant::OP_ADD ? a + b : (p_operator == Variant::OP_SUBTRACT ? a - b : a * b);
+					return ctx.valid;
+				}
+			}
+		}
+	}
 	bool valid = false;
 	Variant result;
-	Variant::evaluate(Variant::Operator(p_operator), ctx.slot(p_left), ctx.slot(p_right), result, valid);
+	Variant::evaluate(Variant::Operator(p_operator), left, right, result, valid);
 	if (valid) {
 		ctx.target(p_dst) = result;
 	}
@@ -346,29 +544,56 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 bool Frame::get(Slot p_dst, Slot p_base, Slot p_index) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
-	ctx.target(p_dst) = ctx.slot(p_base).get(ctx.slot(p_index), &valid);
-	return valid && ctx.valid;
+	const Variant &base = ctx.slot(p_base);
+	const Variant &key = ctx.slot(p_index);
+	if (base.get_type() == Variant::ARRAY && key.get_type() == Variant::INT) {
+		const Array &array = *VariantInternal::get_array(&base);
+		int64_t index = slot_index(*VariantInternal::get_int(&key), array.size());
+		if (index >= 0 && index < array.size()) {
+			VariantInternal::assign_safe_fast(&ctx.target(p_dst), &array[index]);
+			return ctx.valid;
+		}
+	}
+	if (base.get_type() == Variant::DICTIONARY) {
+		const Variant *value = VariantInternal::get_dictionary(&base)->getptr(key);
+		if (value) {
+			VariantInternal::assign_safe_fast(&ctx.target(p_dst), value);
+			return ctx.valid;
+		}
+	}
+	ctx.target(p_dst) = base.get(key, &valid);
+	return ctx.valid;
 }
 
 bool Frame::set(Slot p_base, Slot p_index, Slot p_value) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
 	ctx.slot(p_base).set(ctx.slot(p_index), ctx.slot(p_value), &valid);
-	return valid && ctx.valid;
+	return ctx.valid;
 }
 
 bool Frame::get_named(Slot p_dst, Slot p_base, uint32_t p_name) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
-	ctx.target(p_dst) = ctx.slot(p_base).get_named(ctx.name(p_name), valid);
-	return valid && ctx.valid;
+	const Variant &base = ctx.slot(p_base);
+	const StringName &name = ctx.name(p_name);
+	if (base.get_type() == Variant::VECTOR2I) {
+		if (name == SNAME("x")) {
+			return assign_int(p_dst, VariantInternal::get_vector2i(&base)->x);
+		}
+		if (name == SNAME("y")) {
+			return assign_int(p_dst, VariantInternal::get_vector2i(&base)->y);
+		}
+	}
+	ctx.target(p_dst) = base.get_named(name, valid);
+	return ctx.valid;
 }
 
 bool Frame::set_named(Slot p_base, uint32_t p_name, Slot p_src) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	bool valid = false;
 	ctx.slot(p_base).set_named(ctx.name(p_name), ctx.slot(p_src), valid);
-	return valid && ctx.valid;
+	return ctx.valid;
 }
 
 template <typename F>
@@ -386,7 +611,10 @@ static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_cal
 	}
 	Variant result;
 	p_call(args, count, result);
-	if (!p_ctx.valid || p_ctx.error.error != Callable::CallError::CALL_OK) {
+	// The VM uses an independent CallError per invocation. In release the
+	// returned Variant (including utility diagnostics) is still observable.
+	p_ctx.error.error = Callable::CallError::CALL_OK;
+	if (!p_ctx.valid) {
 		return false;
 	}
 	if (p_dst != NIL) {
@@ -397,9 +625,26 @@ static bool invoke_with_args(NativeCall &p_ctx, Slot p_dst, Args p_args, F p_cal
 
 bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	Variant &base = ctx.slot(p_base);
+	const StringName &method = ctx.name(p_method);
+	if (base.get_type() == Variant::DICTIONARY) {
+		const Dictionary *dict = VariantInternal::get_dictionary(&base);
+		if (p_args.size() == 2 && method == SNAME("get")) {
+			const Variant *value = dict->getptr(ctx.slot(*p_args.begin()));
+			VariantInternal::assign_safe_fast(&ctx.target(p_dst), value ? value : &ctx.slot(p_args.begin()[1]));
+			return ctx.valid;
+		}
+		if (p_args.size() == 1 && method == SNAME("has")) {
+			return boolean(p_dst, dict->has(ctx.slot(*p_args.begin())));
+		}
+	}
+	if (base.get_type() == Variant::CALLABLE && p_args.size() == 0 && method == SNAME("is_valid")) {
+		return boolean(p_dst, VariantInternal::get_callable(&base)->is_valid());
+	}
+	if (base.get_type() == Variant::ARRAY && p_args.size() == 0 && method == SNAME("size")) {
+		return assign_int(p_dst, VariantInternal::get_array(&base)->size());
+	}
 	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result) {
-		Variant &base = ctx.slot(p_base);
-		const StringName &method = ctx.name(p_method);
 		if (base.get_type() == Variant::OBJECT && ctx.valid) {
 			Object *object = base.is_ref_counted() ? *VariantInternal::get_object(&base) : base.get_validated_object();
 			ScriptInstance *instance = object ? object->get_script_instance() : nullptr;
@@ -621,9 +866,14 @@ bool Frame::finish(Slot p_value, int32_t p_convert) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	if (p_convert == Variant::OBJECT || p_convert == Variant::ARRAY || p_convert == Variant::DICTIONARY) {
 		if (!ctx.function->return_type.is_type(ctx.slot(p_value))) {
+			ctx.type_error = true;
 			return false;
 		}
 		p_convert = -1;
+	}
+	if (p_convert > 0 && !Variant::can_convert_strict(ctx.slot(p_value).get_type(), Variant::Type(p_convert))) {
+		ctx.type_error = true;
+		return false;
 	}
 	return ctx.convert(ctx.result, ctx.slot(p_value), p_convert);
 }

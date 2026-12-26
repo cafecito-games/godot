@@ -27,7 +27,7 @@ env_gdscript.CommandNoCache(
 if env.editor_build:
     env_gdscript.CommandNoCache(
         "gdscript_aot_capture.gen.inc",
-        ["gdscript_codegen.h", "gdscript_aot_builder.py"],
+        ["gdscript_codegen.h", "gdscript_aot_builder.py", "aot/schema.json"],
         env.Run(gdscript_aot_builder.make_capture),
     )
 

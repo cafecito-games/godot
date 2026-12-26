@@ -151,13 +151,17 @@ Error collect_function(const GDScriptFunction *fn, const String &key) {
 	data["type_count"] = types.size();
 	data["constant_count"] = fn->get_constant_count();
 	Dictionary integers;
+	Dictionary booleans;
 	for (int i = 0; i < fn->get_constant_count(); i++) {
 		const Variant value = fn->get_constant(i);
 		if (value.get_type() == Variant::INT) {
 			integers[itos(i)] = itos(int64_t(value));
+		} else if (value.get_type() == Variant::BOOL) {
+			booleans[itos(i)] = bool(value);
 		}
 	}
 	data["integers"] = integers;
+	data["booleans"] = booleans;
 	data["id"] = (key + "\n" + JSON::stringify(data, "", true)).sha256_text();
 	plan->inventory[key] = data;
 	const Dictionary entries = plan->selection.get("entries", Dictionary());

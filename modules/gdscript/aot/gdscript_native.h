@@ -44,6 +44,10 @@ inline constexpr Slot MEMBER = 0x80000000u;
 inline constexpr Slot CONSTANT = 0x40000000u;
 inline constexpr Slot NIL = 2;
 
+struct Int2 {
+	int32_t x, y;
+};
+
 class Frame {
 	void *state;
 
@@ -53,6 +57,16 @@ public:
 	bool suspend(Slot p_dst, Slot p_src, uint32_t p_resume);
 	bool resumed(Slot p_dst);
 	bool read_int(Slot p_slot, int64_t &r_value) const;
+	bool read_float(Slot p_slot, double &r_value) const;
+	bool read_vec(Slot p_slot, Int2 &r_value) const;
+	bool read_bool(Slot p_slot, bool &r_value) const;
+	bool load(Slot p_slot, int64_t p_index, Int2 &r_value) const;
+	bool load(Slot p_slot, int64_t p_index, double &r_value) const;
+	bool store(Slot p_slot, int64_t p_index, Int2 p_value);
+	bool store(Slot p_slot, int64_t p_index, double p_value);
+	bool finish_bool(bool p_value);
+	bool finish_float(double p_value);
+	bool finish_vec(Int2 p_value);
 	bool finish_int(int64_t p_value);
 	bool exact_class() const;
 	bool assign_int(Slot p_slot, int64_t p_value);
