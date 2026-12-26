@@ -218,7 +218,7 @@ Error GDScriptAOTExport::begin(const String &p_preset, const HashSet<String> &p_
 		plan->selection = JSON::parse_string(FileAccess::get_file_as_string(selection->next()->get()));
 		const Dictionary entries = plan->selection.get("entries", Dictionary());
 		ERR_FAIL_COND_V_MSG(entries.is_empty() || String(plan->selection.get("build", "")).length() != 64 ||
-						JSON::stringify(plan->selection.get("context", Variant())) != JSON::stringify(plan->context),
+						plan->selection.get("context", Variant()) != JSON::parse_string(JSON::stringify(plan->context)),
 				ERR_INVALID_DATA, "Incompatible AOT plan.");
 	}
 	return OK;
