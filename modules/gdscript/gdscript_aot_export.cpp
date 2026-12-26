@@ -132,7 +132,11 @@ Error collect_inventory(const Ref<GDScript> &p_script, const String &p_prefix) {
 
 		Array constants;
 		for (int i = 0; i < fn->get_constant_count(); i++) {
-			const Variant constant = fn->get_constant(i);
+			Variant constant = fn->get_constant(i);
+			// Builtin typed containers have a null script type operand.
+			if (constant.get_type() == Variant::OBJECT && constant.get_validated_object() == nullptr) {
+				constant = Variant();
+			}
 			if (constant.get_type() == Variant::OBJECT) {
 				GDScript *local = Object::cast_to<GDScript>(constant.get_validated_object());
 				if (!local || local->get_root_script() != p_script->get_root_script()) {
