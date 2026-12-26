@@ -117,6 +117,12 @@ struct GDScriptFunction::VMThreadState {
 	uint32_t heap_spill_count = 0;
 #endif
 
+	// Standard callables often repeat with different receiver instances. Cache
+	// only the script method and revalidate the receiver and epoch on each call.
+	const void *callable_script = nullptr;
+	GDScriptFunction *callable_method = nullptr;
+	uint64_t callable_epoch = 0;
+
 	_FORCE_INLINE_ uint8_t *ensure_buffer() {
 		if (unlikely(buffer == nullptr)) {
 			buffer = static_cast<uint8_t *>(memalloc(VM_TOTAL_ALLOCA_BUDGET));
@@ -218,24 +224,17 @@ struct GDScriptFunction::VMThreadState {
 			}
 			GDScriptInstance *gds_instance = static_cast<GDScriptInstance *>(script_instance);
 			const StringName &method_name = callable->get_method_standard_unchecked();
-			if (unlikely(method_name == SceneStringName(_ready) || method_name == CoreStringName(free_))) {
-				return nullptr;
-			}
-			const GDScript *cursor = gds_instance->get_script_ptr();
-			while (cursor != nullptr) {
-				if (likely(cursor->is_valid())) {
-					HashMap<StringName, GDScriptFunction *>::ConstIterator entry = cursor->get_member_functions().find(method_name);
-					if (entry) {
-						target_function = entry->value;
-						target_instance = gds_instance;
-						break;
-					}
+			const GDScript *receiver = gds_instance->get_script_ptr();
+			if (likely(callable_method && receiver == callable_script && callable_epoch == GDScriptFunction::get_script_clear_epoch() && receiver->is_valid() && callable_method->name == method_name)) {
+				target_function = callable_method;
+			} else {
+				callable_method = static_cast<GDScriptFunction *>(gds_instance->resolve_cached_method(method_name, callable_script, callable_epoch));
+				if (!callable_method) {
+					return nullptr;
 				}
-				cursor = cursor->get_base_script_ptr();
+				target_function = callable_method;
 			}
-			if (target_function == nullptr) {
-				return nullptr;
-			}
+			target_instance = gds_instance;
 		} else {
 			return nullptr;
 		}
@@ -3375,19 +3374,26 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 #ifdef DEBUG_ENABLED
 				bool call_async = (code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
-				LOAD_INSTRUCTION_ARGS
-				CHECK_SPACE(3 + instr_arg_count);
-
-				ip += instr_arg_count;
-
-				int argc = code_ptr[ip + 1];
-				GD_ERR_BREAK(argc < 0);
+				// Both call forms end their address list with a receiver and
+				// result slot. Decode them directly, leaving the argument buffer
+				// for actual parameters only.
+				const int instr_arg_count = code_ptr[ip + 1];
+				CHECK_SPACE(4 + instr_arg_count);
+				GD_ERR_BREAK(instr_arg_count < 2);
+				const int argc = instr_arg_count - 2;
+				GET_VARIANT_PTR(base, argc + 1);
+				GET_VARIANT_PTR(ret_slot, argc + 2);
+				for (int i = 0; i < argc; ++i) {
+					GET_VARIANT_PTR(arg, i + 1);
+					instruction_args[i] = arg;
+				}
+				ip += 1 + instr_arg_count;
+				GD_ERR_BREAK(argc != code_ptr[ip + 1]);
 
 				int methodname_idx = code_ptr[ip + 2];
 				GD_ERR_BREAK(methodname_idx < 0 || methodname_idx >= func->_global_names_count);
 				const StringName *methodname = &func->_global_names_ptr[methodname_idx];
 
-				GET_INSTRUCTION_ARG(base, argc);
 				Variant **argptrs = instruction_args;
 
 #ifdef DEBUG_ENABLED
@@ -3464,7 +3470,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 						cold_state.pending_instance = vm_state.prepared_callable_instance;
 						cold_state.pending_args = vm_state.prepared_callable_args;
 						cold_state.pending_argc = vm_state.prepared_callable_argc;
-						cold_state.pending_ret_slot = call_ret ? instruction_args[argc + 1] : nullptr;
+						cold_state.pending_ret_slot = call_ret ? ret_slot : nullptr;
 						cold_state.pending_return_ip = ip + 3;
 #ifdef DEBUG_ENABLED
 						cold_state.pending_call_ret = call_ret;
@@ -3517,7 +3523,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 							cold_state.pending_instance = gds_target_instance;
 							cold_state.pending_args = argptrs;
 							cold_state.pending_argc = argc;
-							cold_state.pending_ret_slot = call_ret ? instruction_args[argc + 1] : nullptr;
+							cold_state.pending_ret_slot = call_ret ? ret_slot : nullptr;
 							cold_state.pending_return_ip = ip + 3;
 #ifdef DEBUG_ENABLED
 							cold_state.pending_call_ret = call_ret;
@@ -3536,7 +3542,7 @@ Variant GDScriptFunction::_call_vm(GDScriptFunction *func, GDScriptInstance *p_i
 				Callable::CallError err;
 
 				if (call_ret) {
-					GET_INSTRUCTION_ARG(ret, argc + 1);
+					Variant *ret = ret_slot;
 					if (likely(cached_gdscript_func != nullptr)) {
 						Variant call_result = cached_gdscript_func->call(gds_target_instance, (const Variant **)argptrs, argc, err);
 						VariantInternal::assign_move_fast(ret, call_result);

@@ -545,7 +545,9 @@ bool Frame::boxed() const {
 bool Frame::assign_int(Slot p_slot, int64_t p_value) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
 	Variant &dst = ctx.target(p_slot);
-	VariantInternal::initialize(&dst, Variant::INT);
+	if (unlikely(dst.get_type() != Variant::INT)) {
+		VariantInternal::initialize(&dst, Variant::INT);
+	}
 	*VariantInternal::get_int(&dst) = p_value;
 	return ctx.valid;
 }
@@ -727,6 +729,20 @@ bool Frame::evaluate(Slot p_dst, uint32_t p_operator, Slot p_left, Slot p_right)
 					return boolean(p_dst, a > b);
 				case Variant::OP_GREATER_EQUAL:
 					return boolean(p_dst, a >= b);
+			}
+		} else if (left.get_type() == Variant::VECTOR2) {
+			const Vector2 a = *VariantInternal::get_vector2(&left);
+			const Vector2 b = *VariantInternal::get_vector2(&right);
+			switch (p_operator) {
+				case Variant::OP_ADD:
+					ctx.target(p_dst) = a + b;
+					return ctx.valid;
+				case Variant::OP_SUBTRACT:
+					ctx.target(p_dst) = a - b;
+					return ctx.valid;
+				case Variant::OP_MULTIPLY:
+					ctx.target(p_dst) = a * b;
+					return ctx.valid;
 			}
 		} else if (left.get_type() == Variant::VECTOR2I) {
 			const Vector2i a = *VariantInternal::get_vector2i(&left);
@@ -918,6 +934,18 @@ bool Frame::get_named(Slot p_dst, Slot p_base, uint32_t p_name) {
 		}
 		if (name == SNAME("y")) {
 			return assign_int(p_dst, VariantInternal::get_vector2i(&base)->y);
+		}
+	}
+	if (base.get_type() == Variant::VECTOR3I) {
+		const Vector3i &v = *VariantInternal::get_vector3i(&base);
+		if (name == SNAME("x")) {
+			return assign_int(p_dst, v.x);
+		}
+		if (name == SNAME("y")) {
+			return assign_int(p_dst, v.y);
+		}
+		if (name == SNAME("z")) {
+			return assign_int(p_dst, v.z);
 		}
 	}
 	if (base.get_type() == Variant::OBJECT) {
@@ -1126,6 +1154,16 @@ bool Frame::dispatch(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args) {
 				return call(p_dst, p_base, p_method, p_args);
 			}
 		}
+		if (object && !fn && p_args.size() == 2 && ctx.name(p_method) == SNAME("get_meta") && !object->is_class_ptr(GDScript::get_class_ptr_static())) {
+			const Variant &key = ctx.slot(p_args.begin()[0]);
+			if (key.get_type() == Variant::STRING_NAME) {
+				Variant result = object->get_meta(*VariantInternal::get_string_name(&key), ctx.slot(p_args.begin()[1]));
+				if (p_dst != NIL) {
+					VariantInternal::assign_move_fast(&ctx.target(p_dst), result);
+				}
+				return ctx.valid;
+			}
+		}
 		if (object && (fn || !object->is_class_ptr(GDScript::get_class_ptr_static()))) {
 			Variant *args[4];
 			int count = 0;
@@ -1178,6 +1216,22 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 		}
 		if (p_args.size() == 1 && method == SNAME("has")) {
 			return boolean(p_dst, dict->has(ctx.slot(*p_args.begin())));
+		}
+	}
+	if (base.get_type() == Variant::STRING && !p_args.size() && method == SNAME("is_empty")) {
+		return boolean(p_dst, VariantInternal::get_string(&base)->is_empty());
+	}
+	if (base.get_type() == Variant::RECT2) {
+		const Rect2 &rect = *VariantInternal::get_rect2(&base);
+		if (p_args.size() == 0 && method == SNAME("has_area")) {
+			return boolean(p_dst, rect.has_area());
+		}
+		if (p_args.size() == 1 && method == SNAME("intersection")) {
+			const Variant &other = ctx.slot(*p_args.begin());
+			if (other.get_type() == Variant::RECT2) {
+				ctx.target(p_dst) = rect.intersection(*VariantInternal::get_rect2(&other));
+				return ctx.valid;
+			}
 		}
 	}
 	if (base.get_type() == Variant::CALLABLE && p_args.size() == 0 && method == SNAME("is_valid")) {
@@ -1346,6 +1400,9 @@ bool Frame::call(Slot p_dst, Slot p_base, uint32_t p_method, Args p_args, bool p
 
 bool Frame::utility(Slot p_dst, uint32_t p_name, Args p_args) {
 	NativeCall &ctx = *static_cast<NativeCall *>(state);
+	if (p_args.size() == 1 && ctx.name(p_name) == SNAME("str") && ctx.slot(*p_args.begin()).get_type() == Variant::STRING) {
+		return assign(p_dst, *p_args.begin());
+	}
 	return invoke_with_args(ctx, p_dst, p_args, [&](const Variant **p_values, int p_count, Variant &r_result, Callable::CallError &r_error) {
 		Variant::call_utility_function(ctx.name(p_name), &r_result, p_values, p_count, r_error);
 	});
@@ -1359,6 +1416,25 @@ bool Frame::construct(Slot p_dst, uint32_t p_type, Args p_args) {
 			Variant &dst = ctx.target(p_dst);
 			VariantInternal::initialize(&dst, Variant::FLOAT);
 			*VariantInternal::get_float(&dst) = double(number);
+			return ctx.valid;
+		}
+	}
+	if (p_type == Variant::VECTOR3I && p_args.size() == 3) {
+		int64_t x, y, z;
+		const Slot *args = p_args.begin();
+		if (read_int(args[0], x) && read_int(args[1], y) && read_int(args[2], z)) {
+			Variant &dst = ctx.target(p_dst);
+			VariantInternal::initialize(&dst, Variant::VECTOR3I);
+			*VariantInternal::get_vector3i(&dst) = Vector3i(int32_t(x), int32_t(y), int32_t(z));
+			return ctx.valid;
+		}
+	}
+	if (p_type == Variant::RECT2 && p_args.size() == 2) {
+		const Variant &position = ctx.slot(p_args.begin()[0]);
+		const Variant &size = ctx.slot(p_args.begin()[1]);
+		if (position.get_type() == Variant::VECTOR2 && size.get_type() == Variant::VECTOR2) {
+			const Rect2 value(*VariantInternal::get_vector2(&position), *VariantInternal::get_vector2(&size));
+			ctx.target(p_dst) = value;
 			return ctx.valid;
 		}
 	}
