@@ -2640,7 +2640,7 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class, const GDScriptParser::FunctionNode *p_func, bool p_for_ready, bool p_for_lambda) {
 	r_error = OK;
 	CodeGen codegen;
-	#ifdef TOOLS_ENABLED
+#ifdef TOOLS_ENABLED
 	if (p_func && !p_for_lambda && GDScriptCache::has_active_export_session() && GDScriptAOTExport::capture(p_script->get_root_script()->get_script_path())) {
 		codegen.generator = GDScriptAOTExport::generator(p_func->start_line, p_func->end_line);
 	} else

@@ -1377,10 +1377,11 @@ class GDScriptBytecodeLoader::LoadContext {
 			String build;
 			String id;
 			String signature;
-			if (p_lambda_depth || vararg_index != -1 || instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count ||
+			if (p_lambda_depth || function->name != function->method_info.name || function->method_info.default_arguments.size() > argument_count ||
+					vararg_index != -1 || instruction_args_size || stack_size != GDScriptFunction::FIXED_ADDRESSES_MAX + argument_count ||
 					reader.read_utf8_string(build, false) != OK || reader.read_utf8_string(id, false) != OK || reader.read_utf8_string(signature, false) != OK ||
 					build.length() != 64 || id.length() != 64 || !build.is_valid_hex_number(false) || !id.is_valid_hex_number(false) ||
-					native_ids.has(id) || signature != GDScriptAOT::signature(function) || function->_static != bool(function->method_info.flags & METHOD_FLAG_STATIC)) {
+					native_ids.has(id) || signature != GDScriptAOT::signature(function, local_classes[0]->get_path()) || function->_static != bool(function->method_info.flags & METHOD_FLAG_STATIC)) {
 				return reader.fail(ERR_INVALID_DATA, "Malformed or mismatched native function record.");
 			}
 			native_ids.insert(id);

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "../gdscript.h"
+#include "../gdscript_aot.h"
 #include "../gdscript_bytecode_abi.gen.h"
 #include "../gdscript_bytecode_export.h"
 #include "../gdscript_bytecode_format.h"
@@ -316,12 +317,34 @@ static size_t find_section_offset(const Vector<uint8_t> &p_buffer, GDScriptBytec
 }
 
 TEST_SUITE("[Modules][GDScript][Bytecode]") {
+	TEST_CASE("Native registration requires a unique complete ABI table") {
+		constexpr const char *id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		GDScriptNative::Binding entry{ id, id, 4, [](GDScriptNative::Frame &, uint32_t) { return true; } };
+		GDScriptNative::Binding entries[] = { entry, entry };
+		GDScriptNative::Registry table{ GDScriptNative::ABI, id, 1, entries };
+		CHECK(GDScriptAOT::valid_registry(table));
+		table.count = 2;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		table.count = 0;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		table.count = 1;
+		entries[0].entry = nullptr;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		entries[0] = entry;
+		entries[0].signature = "invalid";
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		entries[0] = entry;
+		table.abi++;
+		CHECK_FALSE(GDScriptAOT::valid_registry(table));
+		CHECK(GDScriptAOT::resolve(id, id, id) == nullptr);
+	}
+
 	TEST_CASE("Native scalar entry shares VM argument checks and rejects a retained body") {
 		Ref<GDScript> script = compile_source("extends RefCounted\nstatic func twice(x: int) -> int:\n\treturn x + x\nstatic func run() -> int:\n\treturn twice(7)\n");
 		GDScriptFunction *fn = script->get_member_functions()["twice"];
 		static const GDScriptNative::Binding binding = { "test", "scalar", 5, [](GDScriptNative::Frame &p_frame, uint32_t) {
-			return p_frame.evaluate(4, Variant::OP_ADD, 3, 3) && p_frame.finish(4);
-		} };
+															return p_frame.evaluate(4, Variant::OP_ADD, 3, 3) && p_frame.finish(4);
+														} };
 		GDScriptBytecodeTestAccessor::set_native(fn, &binding);
 		CHECK(GDScriptBytecodeVerifier::verify_function(fn, script.ptr()) != OK);
 		GDScriptBytecodeTestAccessor::mutable_code(fn).clear();

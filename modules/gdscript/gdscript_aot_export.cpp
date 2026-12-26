@@ -125,7 +125,7 @@ Error collect_inventory(const Ref<GDScript> &p_script, const String &p_prefix) {
 		data["args"] = fn->get_argument_count();
 		data["defaults"] = method.default_arguments.size();
 		data["return"] = int(method.return_val.type);
-		data["signature"] = GDScriptAOT::signature(fn);
+		data["signature"] = GDScriptAOT::signature(fn, p_prefix.get_slice("::", 0));
 		if (fn->is_vararg()) {
 			data["unsupported"] = "varargs";
 		} else if (method.flags & METHOD_FLAG_VIRTUAL_REQUIRED) {

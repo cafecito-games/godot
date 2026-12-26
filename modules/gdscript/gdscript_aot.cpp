@@ -83,10 +83,17 @@ struct NativeCall {
 };
 } // namespace
 
-String GDScriptAOT::signature(const GDScriptFunction *p_function) {
-	// Include the owner and slot layout so moving a record cannot redirect a call.
+static void append_native_type(String &r_text, const GDScriptDataType &p_type) {
+	r_text += vformat("|%d:%d:%s:%d", int(p_type.kind), int(p_type.builtin_type), p_type.native_type, p_type.container_element_types.size());
+	for (const GDScriptDataType &element : p_type.container_element_types) {
+		append_native_type(r_text, element);
+	}
+}
+
+String GDScriptAOT::signature(const GDScriptFunction *p_function, const String &p_path) {
+	// Include the owner and VM types so moving a record cannot redirect a call.
 	const MethodInfo method = p_function->get_method_info();
-	String text = p_function->get_script()->get_fully_qualified_name() + "::" + String(method.name);
+	String text = p_path + "|" + p_function->get_script()->get_fully_qualified_name() + "::" + String(method.name);
 	text += vformat("|%d|%d|%d", method.flags, method.arguments.size(), method.default_arguments.size());
 	auto append_type = [&](const PropertyInfo &p_property) {
 		text += vformat("|%d:%s:%d:%s:%d", int(p_property.type), p_property.class_name, int(p_property.hint), p_property.hint_string, p_property.usage);
@@ -95,20 +102,34 @@ String GDScriptAOT::signature(const GDScriptFunction *p_function) {
 		append_type(argument);
 	}
 	append_type(method.return_val);
+	for (const GDScriptDataType &type : p_function->argument_types) {
+		append_native_type(text, type);
+	}
+	append_native_type(text, p_function->return_type);
 	return text.sha256_text();
 }
 
-bool GDScriptNative::install(const Registry &p_registry) {
-	if (invalid_registry || registry || p_registry.abi != ABI || !p_registry.build || !p_registry.count || !p_registry.bindings) {
-		invalid_registry = true;
+static bool valid_identity(const char *p_value) {
+	return p_value && strlen(p_value) == 64 && strspn(p_value, "0123456789abcdef") == 64;
+}
+
+bool GDScriptAOT::valid_registry(const GDScriptNative::Registry &p_registry) {
+	if (p_registry.abi != GDScriptNative::ABI || !valid_identity(p_registry.build) || !p_registry.count || !p_registry.bindings) {
 		return false;
 	}
 	for (uint32_t i = 0; i < p_registry.count; i++) {
-		const Binding &entry = p_registry.bindings[i];
-		if (!entry.id || !entry.signature || !entry.entry || (i && strcmp(p_registry.bindings[i - 1].id, entry.id) >= 0)) {
-			invalid_registry = true;
+		const GDScriptNative::Binding &entry = p_registry.bindings[i];
+		if (!valid_identity(entry.id) || !valid_identity(entry.signature) || !entry.entry || entry.slots < 3 || (i && strcmp(p_registry.bindings[i - 1].id, entry.id) >= 0)) {
 			return false;
 		}
+	}
+	return true;
+}
+
+bool GDScriptNative::install(const Registry &p_registry) {
+	if (invalid_registry || registry || !GDScriptAOT::valid_registry(p_registry)) {
+		invalid_registry = true;
+		return false;
 	}
 	registry = &p_registry;
 	return true;

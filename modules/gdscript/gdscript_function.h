@@ -31,7 +31,6 @@
 #pragma once
 
 #include "aot/gdscript_native.h"
-
 #include "gdscript_bytecode_format.h"
 #include "gdscript_utility_functions.h"
 
@@ -266,6 +265,7 @@ private:
 	friend class GDScriptLanguage;
 	friend class GDScriptBytecodeExporter;
 	friend class GDScriptBytecodeLoader;
+	friend class GDScriptAOT;
 	friend class GDScriptBytecodeVerifier;
 #ifdef TESTS_ENABLED
 	friend class GDScriptBytecodeAbiTestAccessor;
