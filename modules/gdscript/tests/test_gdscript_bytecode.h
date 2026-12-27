@@ -53,7 +53,9 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/version.h"
+#include "scene/resources/image_texture.h"
 #include "tests/test_macros.h"
+#include "tests/test_tools.h"
 #include "tests/test_utils.h"
 
 #ifdef GDSCRIPT_BYTECODE_EXPORT_ENABLED
@@ -377,6 +379,60 @@ TEST_SUITE("[Modules][GDScript][Bytecode]") {
 	}
 
 #ifdef TOOLS_ENABLED
+	TEST_CASE("Offline inspection accepts typed resource preloads without loading their paths") {
+		const String path = "res://typed_constants.gd";
+		Ref<GDScript> script = compile_source("extends RefCounted\nfunc sample():\n\tpass\n", path);
+		Ref<ImageTexture> texture = memnew(ImageTexture);
+		texture->set_path_cache("res://absent.png");
+		Ref<GDScript> item_type = compile_source("extends Resource\n", "res://absent_type.gd");
+		Ref<Resource> item = memnew(Resource);
+		item->set_script(item_type);
+		item->set_path_cache("res://absent_item.tres");
+
+		Array textures;
+		textures.set_typed(Variant::OBJECT, "Texture2D", Variant());
+		textures.push_back(texture);
+		textures.make_read_only();
+		Array items;
+		items.set_typed(Variant::OBJECT, "Resource", item_type);
+		items.push_back(item);
+		items.make_read_only();
+		Dictionary lookup;
+		lookup.set_typed(Variant::OBJECT, "Texture2D", Variant(), Variant::OBJECT, "Resource", item_type);
+		lookup[texture] = item;
+		lookup.make_read_only();
+		auto &constants = GDScriptBytecodeTestAccessor::mutable_script_constants(script.ptr());
+		constants["TEXTURES"] = textures;
+		constants["ITEMS"] = items;
+		constants["LOOKUP"] = lookup;
+		const Vector<uint8_t> bytes = export_script_bytes(script);
+
+		// A successful return alone used to hide failed typed insertions.
+		ErrorDetector detector;
+		Array records;
+		String error;
+		REQUIRE_MESSAGE(GDScriptBytecodeLoader::inspect(bytes, path, records, &error) == OK, error);
+		CHECK_FALSE(detector.has_error);
+		CHECK_FALSE(records.is_empty());
+
+		StubExternalResolver resolver;
+		resolver.scripts[item_type->get_path()] = item_type;
+		resolver.resources[item->get_path()] = item;
+		resolver.resources[texture->get_path()] = texture;
+		const Ref<GDScript> loaded = load_script_bytes(bytes, path, &resolver);
+		const Array loaded_textures = loaded->get_constants()["TEXTURES"];
+		const Array loaded_items = loaded->get_constants()["ITEMS"];
+		const Dictionary loaded_lookup = loaded->get_constants()["LOOKUP"];
+		CHECK(loaded_textures.get_typed_class_name() == SNAME("Texture2D"));
+		CHECK(loaded_textures[0] == Variant(texture));
+		CHECK(loaded_items.get_typed_script() == Variant(item_type));
+		CHECK(loaded_items[0] == Variant(item));
+		CHECK(loaded_lookup.get_typed_key_class_name() == SNAME("Texture2D"));
+		CHECK(loaded_lookup.get_typed_value_script() == Variant(item_type));
+		CHECK(loaded_lookup.get(texture, Variant()) == Variant(item));
+		CHECK_FALSE(detector.has_error);
+	}
+
 	TEST_CASE("Abstract initialization binds code and symbols independently of table indices") {
 		const String path = "res://test_bytecode_inline.gd";
 		auto inspect = [&](const Ref<GDScript> &p_script) {

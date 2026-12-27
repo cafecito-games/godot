@@ -718,6 +718,15 @@ class GDScriptBytecodeLoader::LoadContext {
 			}
 		}
 
+		// External resources carry a path, not a concrete class. OfflineResolver
+		// returns inert Resource objects and never loads or attaches scripts.
+		// Match only the inspection container to those placeholders, after
+		// decoding the full declaration. The proof uses the original wire bytes.
+		if (inspection && r_type.builtin_type == Variant::OBJECT && ClassDB::is_parent_class(r_type.class_name, SNAME("Resource"))) {
+			r_type.class_name = SNAME("Resource");
+			r_type.script.unref();
+		}
+
 		return OK;
 	}
 
