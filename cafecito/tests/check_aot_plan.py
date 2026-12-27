@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,14 +23,27 @@ def check_aot_plan(editor: Path) -> None:
             encoding="utf-8",
         )
         (project / "probe.gd").write_text(
-            "extends RefCounted\nstatic func either(a: bool, b: bool) -> bool:\n    return a or b\n",
+            "@abstract\nextends RefCounted\n@abstract func sample(value: int = 7) -> void\n"
+            "static func either(a: bool, b: bool) -> bool:\n    return a or b\n",
             encoding="utf-8",
         )
         plan = root / "plan.json"
         command = [editor, "--headless", "--path", project]
         subprocess.run([*command, "--import"], check=True, timeout=60)
         subprocess.run([*command, "--aot-plan", "Linux", plan], check=True, timeout=60)
-        operations = json.loads(plan.read_text(encoding="utf-8"))["functions"]["res://probe.gd::either"]["ops"]
+        functions = json.loads(plan.read_text(encoding="utf-8"))["functions"]
+        declaration = functions["res://probe.gd::sample"]
+        proof = declaration["initialization"]
+        counts = {"words", "jumps", "constants", "names"}
+        if (
+            declaration["unsupported"] != "abstract"
+            or declaration["defaults"] != 1
+            or set(proof) != counts | {"digest"}
+            or not re.fullmatch("[a-f0-9]{64}", proof["digest"])
+            or any(type(proof[key]) is not int or proof[key] < 0 for key in counts)
+        ):
+            raise ValueError("Invalid abstract initialization evidence")
+        operations = functions["res://probe.gd::either"]["ops"]
         expected = {"write_or_left_operand", "write_or_right_operand", "write_end_or"}
         for name, _, operands in operations:
             if name in expected:

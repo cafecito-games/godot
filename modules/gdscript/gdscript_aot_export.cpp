@@ -141,7 +141,10 @@ Error collect_function(const GDScriptFunction *fn, const String &key) {
 	data["return"] = int(method.return_val.type);
 	data["signature"] = GDScriptAOT::signature(fn, key);
 	if (method.flags & METHOD_FLAG_VIRTUAL_REQUIRED) {
+		Dictionary initialization;
+		ERR_FAIL_COND_V(GDScriptBytecodeExporter::abstract_initialization(fn, initialization) != OK, ERR_INVALID_DATA);
 		data["unsupported"] = "abstract";
+		data["initialization"] = initialization;
 	}
 
 	// Keep the same typed, read-only and reference semantics as compiled scripts.

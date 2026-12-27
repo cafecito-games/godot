@@ -34,6 +34,7 @@
 #include "gdscript_bytecode_abi.gen.h"
 #include "gdscript_bytecode_verifier.h"
 #include "gdscript_cache.h"
+#include "gdscript_initializer_proof.h"
 #include "gdscript_utility_callable.h"
 #include "gdscript_utility_functions.h"
 
@@ -366,6 +367,10 @@ class GDScriptBytecodeLoader::LoadContext {
 	bool mixed = false;
 	HashSet<String> native_ids;
 	Array *inspection = nullptr;
+#ifdef TOOLS_ENABLED
+	GDScriptInitializerProof *proof = nullptr;
+	const uint8_t *record_start = nullptr;
+#endif
 	BytecodeReader reader;
 	Vector<uint8_t> decompressed_payload;
 	GDScriptBytecodeExternalResolver *resolver = nullptr;
@@ -424,6 +429,11 @@ class GDScriptBytecodeLoader::LoadContext {
 			return reader.fail(ERR_INVALID_DATA, vformat("String table index %d out of range (size=%d).", index, string_table.size()));
 		}
 		r_out = string_table[index];
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			proof->symbol(record_start, reader.current_ptr() - record_start - 4, r_out);
+		}
+#endif
 		return OK;
 	}
 
@@ -488,6 +498,11 @@ class GDScriptBytecodeLoader::LoadContext {
 				return reader.fail(ERR_INVALID_DATA, vformat("Local ScriptRef index %d out of range (class_count=%d).", local_index, local_classes.size()));
 			}
 			r_script = local_classes[local_index];
+#ifdef TOOLS_ENABLED
+			if (proof) {
+				proof->symbol(record_start, reader.current_ptr() - record_start - 4, r_script->get_fully_qualified_name());
+			}
+#endif
 			r_is_local_class = true;
 			return OK;
 		}
@@ -1371,6 +1386,14 @@ class GDScriptBytecodeLoader::LoadContext {
 			}
 		} function_guard{ function };
 
+#ifdef TOOLS_ENABLED
+		GDScriptInitializerProof capture;
+		if (inspection) {
+			record_start = reader.current_ptr();
+			capture.start();
+			proof = &capture;
+		}
+#endif
 		Error error = read_string_name_index(function->name);
 		if (error != OK) {
 			return error;
@@ -1379,6 +1402,11 @@ class GDScriptBytecodeLoader::LoadContext {
 		if (error != OK) {
 			return error;
 		}
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			proof->consume(record_start, reader.current_ptr() - record_start, 4);
+		}
+#endif
 		int32_t initial_line = 0;
 		error = reader.read_i32(initial_line);
 		if (error != OK || initial_line < 0) {
@@ -1460,6 +1488,14 @@ class GDScriptBytecodeLoader::LoadContext {
 			return error;
 		}
 
+#ifdef TOOLS_ENABLED
+		const bool is_abstract = (function->method_info.flags & METHOD_FLAG_VIRTUAL_REQUIRED) != 0;
+		if (!is_abstract) {
+			proof = nullptr;
+		} else if (proof && mixed) {
+			proof->consume(record_start, reader.current_ptr() - record_start, 1);
+		}
+#endif
 		bool native = false;
 		if (mixed) {
 			error = reader.read_bool(native);
@@ -1476,6 +1512,14 @@ class GDScriptBytecodeLoader::LoadContext {
 		if (inspection) {
 			record["member"] = member;
 			record["kind"] = native ? "native" : "bytecode";
+#ifdef TOOLS_ENABLED
+			if (native && is_abstract) {
+				return reader.fail(ERR_INVALID_DATA, "Abstract native record.");
+			}
+			if (!native) {
+				record["abstract"] = is_abstract;
+			}
+#endif
 			record["words"] = 0;
 			record["constants"] = 0;
 			record["names"] = 0;
@@ -1568,6 +1612,11 @@ class GDScriptBytecodeLoader::LoadContext {
 			}
 			function->code.write[index] = profile ? static_cast<int32_t>(profile->decode_word(static_cast<uint32_t>(word))) : word;
 		}
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			proof->code(record_start, reader.current_ptr() - record_start - code_size * 4, function->code);
+		}
+#endif
 		function->_code_size = static_cast<int>(code_size);
 		function->_code_ptr = function->code.ptrw();
 
@@ -1583,6 +1632,11 @@ class GDScriptBytecodeLoader::LoadContext {
 		if (optional_arg_count > static_cast<uint32_t>(argument_count)) {
 			return reader.fail(ERR_INVALID_DATA, vformat("Function \"%s\" optional_arg_count %d exceeds argument_count %d.", String(function->name), optional_arg_count, argument_count));
 		}
+#ifdef TOOLS_ENABLED
+		if (proof && (function->name != function->method_info.name || function->method_info.default_arguments.size() != int(optional_arg_count) || function->method_info.arguments.size() != argument_count || function->_static != bool(function->method_info.flags & METHOD_FLAG_STATIC))) {
+			return reader.fail(ERR_INVALID_DATA, "Conflicting abstract declaration metadata.");
+		}
+#endif
 		const uint32_t expected_default_jump_count = optional_arg_count == 0 ? 0u : (optional_arg_count + 1u);
 		if (default_jump_count != expected_default_jump_count) {
 			return reader.fail(ERR_INVALID_DATA, vformat("Function \"%s\" default_jump_count %d != expected %d.", String(function->name), default_jump_count, expected_default_jump_count));
@@ -2092,6 +2146,14 @@ class GDScriptBytecodeLoader::LoadContext {
 			}
 		}
 
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			// Finish the unmodified record, including every fixup, before
+			// descending into independently inspected child functions.
+			proof->consume(record_start, reader.current_ptr() - record_start);
+			proof = nullptr;
+		}
+#endif
 #ifdef DEBUG_ENABLED
 		function->func_cname = (String(function->source) + " - " + String(function->name)).utf8();
 		function->_func_cname = function->func_cname.get_data();
@@ -2113,6 +2175,17 @@ class GDScriptBytecodeLoader::LoadContext {
 			record["constants"] = function->constants.size();
 			record["names"] = function->global_names.size();
 			record["jumps"] = function->default_arguments.size();
+#ifdef TOOLS_ENABLED
+			if (is_abstract) {
+				const String digest = capture.finish(function);
+				if (digest.is_empty()) {
+					return reader.fail(ERR_INVALID_DATA, "Incomplete abstract initialization.");
+				}
+				record["signature"] = GDScriptAOT::signature(function, local_classes[0]->get_path() + "::" + member);
+				record["defaults"] = function->_default_arg_count;
+				record["initialization"] = digest;
+			}
+#endif
 		}
 		function->prepare_vm_frame_metadata();
 		r_function = function_guard.release();

@@ -35,6 +35,7 @@
 #include "gdscript_bytecode_abi.gen.h"
 #ifdef TOOLS_ENABLED
 #include "gdscript_aot_export.h"
+#include "gdscript_initializer_proof.h"
 #endif
 #include "gdscript_utility_callable.h"
 
@@ -160,6 +161,10 @@ class GDScriptBytecodeExporter::ExportContext {
 	GDScriptBytecodeExporter::Options options;
 	String *error_message = nullptr;
 
+#ifdef TOOLS_ENABLED
+	GDScriptInitializerProof *proof = nullptr;
+	const BytecodeWriter *proof_writer = nullptr;
+#endif
 	bool mixed = false;
 	Vector<const GDScript *> local_classes;
 	HashMap<const GDScript *, uint32_t> local_class_indices;
@@ -177,6 +182,12 @@ class GDScriptBytecodeExporter::ExportContext {
 	}
 
 	uint32_t intern_string(const String &p_value) {
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			const auto &bytes = proof_writer->get_bytes();
+			proof->symbol(bytes.ptr(), bytes.size(), p_value);
+		}
+#endif
 		HashMap<String, uint32_t>::ConstIterator existing = string_table_indices.find(p_value);
 		if (existing) {
 			return existing->value;
@@ -237,6 +248,11 @@ class GDScriptBytecodeExporter::ExportContext {
 		HashMap<const GDScript *, uint32_t>::ConstIterator local_entry = local_class_indices.find(p_script);
 		if (local_entry) {
 			r_writer.write_u8(SCRIPT_REF_LOCAL);
+#ifdef TOOLS_ENABLED
+			if (proof) {
+				proof->symbol(r_writer.get_bytes().ptr(), r_writer.get_bytes().size(), p_script->get_fully_qualified_name());
+			}
+#endif
 			r_writer.write_u32(local_entry->value);
 			return OK;
 		}
@@ -737,6 +753,11 @@ class GDScriptBytecodeExporter::ExportContext {
 		r_writer.write_u32(intern_string_name(p_function->name));
 		r_writer.write_bool(p_function->_static);
 		const int32_t serialized_initial_line = (options.release_profile && !options.emit_line_opcodes) ? 0 : MAX(0, p_function->_initial_line);
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			proof->consume(r_writer.get_bytes().ptr(), r_writer.get_bytes().size(), 4);
+		}
+#endif
 		r_writer.write_i32(serialized_initial_line);
 		r_writer.write_i32(static_cast<int32_t>(p_function->_argument_count));
 		r_writer.write_i32(static_cast<int32_t>(p_function->_vararg_index));
@@ -913,6 +934,12 @@ class GDScriptBytecodeExporter::ExportContext {
 			r_writer.write_u32(intern_string_name(store_fixup.global_name));
 		}
 
+#ifdef TOOLS_ENABLED
+		if (proof) {
+			proof->consume(r_writer.get_bytes().ptr(), r_writer.get_bytes().size());
+			return OK;
+		}
+#endif
 		return write_lambdas(r_writer, p_owning_script, p_function, p_lambda_depth);
 	}
 
@@ -1062,6 +1089,36 @@ public:
 			}
 		}
 	}
+
+#ifdef TOOLS_ENABLED
+	Error initialization(const GDScriptFunction *p_fn, Dictionary &r_proof) {
+		// The compiler enters an empty body after default setup. The first
+		// jump is the no-defaults-needed entry point after optimization.
+		ERR_FAIL_COND_V(!(p_fn->method_info.flags & METHOD_FLAG_VIRTUAL_REQUIRED) ||
+						p_fn->method_info.default_arguments.size() != p_fn->_default_arg_count,
+				ERR_INVALID_DATA);
+		const int body = p_fn->default_arguments.is_empty() ? 0 : p_fn->default_arguments[0];
+		ERR_FAIL_COND_V(body < 0 || body != p_fn->code.size() - 1 || p_fn->code[body] != GDScriptFunction::OPCODE_END, ERR_INVALID_DATA);
+		Error err = collect_local_classes(root_script, 0);
+		ERR_FAIL_COND_V(err != OK, err);
+		BytecodeWriter writer;
+		GDScriptInitializerProof capture;
+		capture.start();
+		proof = &capture;
+		proof_writer = &writer;
+		profile = nullptr; // Hash sanitized, decoded words.
+		err = write_function_record(writer, p_fn->get_script(), p_fn, 0);
+		ERR_FAIL_COND_V(err != OK, err);
+		const String digest = capture.finish(p_fn);
+		ERR_FAIL_COND_V(digest.is_empty(), ERR_INVALID_DATA);
+		r_proof["words"] = p_fn->code.size();
+		r_proof["jumps"] = p_fn->default_arguments.size();
+		r_proof["constants"] = p_fn->constants.size();
+		r_proof["names"] = p_fn->global_names.size();
+		r_proof["digest"] = digest;
+		return OK;
+	}
+#endif
 
 	Error literals(const GDScriptFunction *p_fn, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
 		Error err = collect_local_classes(root_script, 0);
@@ -1264,6 +1321,13 @@ public:
 		return false;
 	}
 };
+
+#ifdef TOOLS_ENABLED
+Error GDScriptBytecodeExporter::abstract_initialization(const GDScriptFunction *p_function, Dictionary &r_proof) {
+	ExportContext context(p_function->get_script()->get_root_script(), Options(), nullptr);
+	return context.initialization(p_function, r_proof);
+}
+#endif
 
 Error GDScriptBytecodeExporter::native_literals(const GDScriptFunction *p_function, const Vector<GDScriptDataType> &p_types, Vector<uint8_t> &r_buffer) {
 	ExportContext context(p_function->get_script()->get_root_script(), Options(), nullptr);
