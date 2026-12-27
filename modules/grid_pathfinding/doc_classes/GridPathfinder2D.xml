@@ -1,0 +1,288 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="GridPathfinder2D" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Finds a route across a bounded tile grid, with per-edge barriers, byte-coded cell costs and a node budget.
+	</brief_description>
+	<description>
+		[GridPathfinder2D] searches a rectangular grid of cells for the cheapest route between two of them, and is built for grids that arrive a window at a time and for searches that have to answer within a fixed amount of work.
+		It differs from [AStarGrid2D] in what it can describe and in what it promises:
+		- Barriers sit [i]between[/i] cells rather than on them, so a thin wall can separate two cells that both stay walkable. See [method set_point_blocked_sides].
+		- A cell's cost is one byte, resolved through [member cost_denominator], and impassability is one of those byte values rather than a separate layer. See [member solid_codes].
+		- Whole windows of cells are ingested at once, with no per-cell call and no rebuild step. See [method update_cost_codes].
+		- A search can be capped at [member node_budget] expansions, and reports whether it ran out of budget or proved the destination unreachable. See [method get_last_search_outcome].
+		- A cell can be marked as somewhere a route may end but never pass through. See [method set_point_traversable].
+		- The search is deterministic, including which of several equally cheap routes it returns, so its output can be held to a fixture or matched against another implementation.
+		Movement is four-directional, never diagonal.
+		A new region is impassable: every cell starts at code [code]0[/code], which the default [member solid_codes] names as impassable. Ingest costs before searching.
+		[codeblock]
+		var pathfinder = GridPathfinder2D.new()
+		pathfinder.region = Rect2i(0, 0, 32, 32)
+		pathfinder.node_budget = 4096
+
+		# Ordinary terrain everywhere: code 10 over a denominator of 10 is a cost of 1.
+		var costs = PackedByteArray()
+		costs.resize(32 * 32)
+		costs.fill(10)
+		pathfinder.set_cost_codes(costs)
+
+		# A wall along the right-hand side of (4, 4), passable on both cells.
+		pathfinder.set_point_blocked_sides(Vector2i(4, 4), GridPathfinder2D.BARRIER_RIGHT)
+
+		var path = pathfinder.get_point_path(Vector2i(0, 0), Vector2i(10, 10))
+		if pathfinder.get_last_search_outcome() == GridPathfinder2D.OUTCOME_FOUND:
+		    print(path) # Excludes the starting cell, includes (10, 10).
+		[/codeblock]
+		Cell coordinates are absolute: they run from [member region]'s position to its far corner, as they do on [AStarGrid2D]. An instance is not safe to use from more than one thread at a time, and a search cannot be started from inside another one on the same instance.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="clear">
+			<return type="void" />
+			<description>
+				Empties the grid and sets [member region] to [code]Rect2i(0, 0, 0, 0)[/code].
+			</description>
+		</method>
+		<method name="get_blocked_sides" qualifiers="const">
+			<return type="PackedByteArray" />
+			<description>
+				Returns the barrier mask of every cell in [member region], row-major, one byte each, in the canonical [code]1 &lt;&lt; Side[/code] encoding whatever [member blocked_side_bits] says on ingest.
+			</description>
+		</method>
+		<method name="get_cost_codes" qualifiers="const">
+			<return type="PackedByteArray" />
+			<description>
+				Returns the cost code of every cell in [member region], row-major, one byte each.
+			</description>
+		</method>
+		<method name="get_last_nodes_expanded" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns how many cells the most recent search expanded. A search that returns [constant OUTCOME_BUDGET_EXCEEDED] has spent its whole [member node_budget], so this is the most expensive thing a single search can do.
+			</description>
+		</method>
+		<method name="get_last_search_outcome" qualifiers="const">
+			<return type="int" enum="GridPathfinder2D.SearchOutcome" />
+			<description>
+				Returns how the most recent search ended, or [constant OUTCOME_NOT_RUN] before the first one.
+				This is the only way to tell an empty path that arrived from an empty path that gave up: [method get_point_path] returns nothing in both cases.
+			</description>
+		</method>
+		<method name="get_point_blocked_sides" qualifiers="const">
+			<return type="int" enum="GridPathfinder2D.SideBarrier" is_bitfield="true" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns which sides of a cell carry a barrier, always in the canonical [code]1 &lt;&lt; Side[/code] encoding. See [method set_point_blocked_sides].
+			</description>
+		</method>
+		<method name="get_point_cost" qualifiers="const">
+			<return type="float" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns the resolved movement cost of a cell, that is, its code divided by [member cost_denominator]. A code of [code]0[/code] means "nothing authored" and resolves to [code]1.0[/code] rather than to free passage.
+				Returns the default cost of [code]1.0[/code] for a cell outside [member region] and for an impassable one, neither of which is ever stepped on; [method get_point_cost_code] still reports what is stored there.
+			</description>
+		</method>
+		<method name="get_point_cost_code" qualifiers="const">
+			<return type="int" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns the cost code stored for a cell. See [method set_point_cost_code].
+			</description>
+		</method>
+		<method name="get_point_path">
+			<return type="PackedVector2Array" />
+			<param index="0" name="from" type="Vector2i" />
+			<param index="1" name="to" type="Vector2i" />
+			<description>
+				Searches for the cheapest route from [param from] to [param to] and returns the cells to walk, [b]excluding[/b] [param from] and [b]including[/b] [param to].
+				[b]Note:[/b] the returned [Vector2] values are cell coordinates, not positions in world space. This is unlike [method AStarGrid2D.get_point_path], which scales its result by [member AStarGrid2D.cell_size]; this class has no notion of how large a cell is on screen.
+				Returns an empty array when [param from] and [param to] are the same cell, and when no route was produced at all; call [method get_last_search_outcome] to tell those apart. A partial route is never returned.
+				An endpoint outside [member region], or on an impassable cell, is reported as [constant OUTCOME_UNREACHABLE] rather than as an error.
+			</description>
+		</method>
+		<method name="get_point_path_avoiding">
+			<return type="PackedVector2Array" />
+			<param index="0" name="from" type="Vector2i" />
+			<param index="1" name="to" type="Vector2i" />
+			<param index="2" name="blocked_cells" type="PackedVector2Array" />
+			<description>
+				As [method get_point_path], but also refuses the cells in [param blocked_cells] for this one search. Use it for whatever occupies the grid from moment to moment, such as other movers, without touching the grid itself.
+				A destination in [param blocked_cells] is [constant OUTCOME_UNREACHABLE] at once, before anything is expanded. The starting cell is never checked against the set, so a mover standing in an occupied cell can still leave it. Cells outside [member region] are ignored.
+			</description>
+		</method>
+		<method name="get_size" qualifiers="const">
+			<return type="Vector2i" />
+			<description>
+				Returns the size of [member region], in cells.
+			</description>
+		</method>
+		<method name="get_total_budget_exceeded" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns how many searches have ended in [constant OUTCOME_BUDGET_EXCEEDED] since the last [method reset_statistics]. Counting searches without counting these averages the signal away, because an exhausted search has spent its entire budget.
+			</description>
+		</method>
+		<method name="get_total_nodes_expanded" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns how many cells every search has expanded in total since the last [method reset_statistics].
+			</description>
+		</method>
+		<method name="get_total_searches" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns how many searches have run since the last [method reset_statistics], including those rejected before expanding anything.
+			</description>
+		</method>
+		<method name="is_in_bounds" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns [code]true[/code] when a cell lies inside [member region].
+			</description>
+		</method>
+		<method name="is_point_solid" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns [code]true[/code] when a cell's cost code is one of [member solid_codes], or when the cell lies outside [member region].
+			</description>
+		</method>
+		<method name="is_point_traversable" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns [code]true[/code] when a route may pass through a cell. See [method set_point_traversable].
+			</description>
+		</method>
+		<method name="reset_statistics">
+			<return type="void" />
+			<description>
+				Sets every counter reported by [method get_total_searches], [method get_total_nodes_expanded], [method get_total_budget_exceeded] and [method get_last_nodes_expanded] back to zero.
+			</description>
+		</method>
+		<method name="set_blocked_sides">
+			<return type="void" />
+			<param index="0" name="masks" type="PackedByteArray" />
+			<description>
+				Replaces the barrier mask of every cell in [member region] at once. [param masks] is row-major, one byte per cell, and is read in the encoding named by [member blocked_side_bits].
+				Does nothing and reports an error when [param masks] is not exactly one byte per cell.
+			</description>
+		</method>
+		<method name="set_cost_codes">
+			<return type="void" />
+			<param index="0" name="codes" type="PackedByteArray" />
+			<description>
+				Replaces the cost code of every cell in [member region] at once. [param codes] is row-major, one byte per cell.
+				Does nothing and reports an error when [param codes] is not exactly one byte per cell.
+			</description>
+		</method>
+		<method name="set_point_blocked_sides">
+			<return type="void" />
+			<param index="0" name="point" type="Vector2i" />
+			<param index="1" name="sides" type="int" enum="GridPathfinder2D.SideBarrier" is_bitfield="true" />
+			<description>
+				Sets which sides of a cell carry a barrier, in the canonical [code]1 &lt;&lt; Side[/code] encoding regardless of [member blocked_side_bits].
+				A step between two neighboring cells is refused when the cell being left carries the side facing the other, [b]or[/b] the cell being entered carries the side facing back. Either one alone is enough, so a wall only has to be recorded once and still blocks both ways.
+			</description>
+		</method>
+		<method name="set_point_cost_code">
+			<return type="void" />
+			<param index="0" name="point" type="Vector2i" />
+			<param index="1" name="code" type="int" />
+			<description>
+				Sets one cell's cost code, a value from [code]0[/code] to [code]255[/code]. The cell's movement cost becomes the code divided by [member cost_denominator], unless the code is one of [member solid_codes], which makes the cell impassable.
+				This is for incidental edits. To take in a whole window of cells, use [method update_cost_codes].
+			</description>
+		</method>
+		<method name="set_point_traversable">
+			<return type="void" />
+			<param index="0" name="point" type="Vector2i" />
+			<param index="1" name="traversable" type="bool" />
+			<description>
+				Sets whether a route may pass [i]through[/i] a cell. A cell that may not is still a legal destination and a legal starting point, and is still ordinary terrain as far as cost goes; it is simply never crossed on the way to somewhere else.
+				Use it for cells something may stand on but should not be routed over. Every cell starts traversable.
+			</description>
+		</method>
+		<method name="update_blocked_sides">
+			<return type="void" />
+			<param index="0" name="window" type="Rect2i" />
+			<param index="1" name="masks" type="PackedByteArray" />
+			<description>
+				Replaces the barrier masks inside [param window] only, leaving every cell outside it untouched. [param masks] is row-major over [param window] and is read in the encoding named by [member blocked_side_bits].
+				Does nothing and reports an error when [param window] does not fit inside [member region], or when [param masks] is not exactly one byte per cell of [param window].
+			</description>
+		</method>
+		<method name="update_cost_codes">
+			<return type="void" />
+			<param index="0" name="window" type="Rect2i" />
+			<param index="1" name="codes" type="PackedByteArray" />
+			<description>
+				Replaces the cost codes inside [param window] only, leaving every cell outside it untouched. [param codes] is row-major over [param window].
+				This is the path to use for a grid that arrives in pieces: the work it does is proportional to [param window], never to [member region], however large the region is.
+				Does nothing and reports an error when [param window] does not fit inside [member region], or when [param codes] is not exactly one byte per cell of [param window].
+			</description>
+		</method>
+		<method name="update_traversable">
+			<return type="void" />
+			<param index="0" name="window" type="Rect2i" />
+			<param index="1" name="flags" type="PackedByteArray" />
+			<description>
+				Replaces the traversability of the cells inside [param window] only, leaving every cell outside it untouched. [param flags] is row-major over [param window], one byte per cell, where any non-zero value means the cell may be routed through.
+				Does nothing and reports an error when [param window] does not fit inside [member region], or when [param flags] is not exactly one byte per cell of [param window].
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="blocked_side_bits" type="PackedByteArray" setter="set_blocked_side_bits" getter="get_blocked_side_bits" default="PackedByteArray(1, 2, 4, 8)">
+			Four bytes naming which bit means left, top, right and bottom, in that order, in the masks handed to [method set_blocked_sides] and [method update_blocked_sides]. Each must be a single bit, non-zero, and different from the other three.
+			It exists so a project whose grid already carries barriers in some encoding of its own can hand those bytes over as they are, with no per-cell translation pass. Masks are stored and reported in the canonical [code]1 &lt;&lt; Side[/code] encoding whatever this says.
+		</member>
+		<member name="cost_denominator" type="int" setter="set_cost_denominator" getter="get_cost_denominator" default="10">
+			What a cost code is divided by to get a cell's movement cost, so the default of [code]10[/code] makes a code of [code]10[/code] cost one unit and a code of [code]5[/code] cost half of one. Must be at least [code]1[/code].
+		</member>
+		<member name="node_budget" type="int" setter="set_node_budget" getter="get_node_budget" default="0">
+			The most cells a single search may expand. [code]0[/code] means no limit.
+			A search that reaches the limit returns [constant OUTCOME_BUDGET_EXCEEDED] and an empty path, which is distinct from having proved the destination unreachable. A budget of [i]n[/i] permits exactly [i]n[/i] expansions, and a destination reached on the [i]n[/i]th still counts as found.
+			Set this when a search has to fit inside a frame: without it, a tap on a sealed-off cell searches everything it can reach before giving up.
+		</member>
+		<member name="region" type="Rect2i" setter="set_region" getter="get_region" default="Rect2i(0, 0, 0, 0)">
+			The rectangle of cells this pathfinder covers. Cell coordinates are absolute, running from this rectangle's position to its far corner.
+			Assigning this reallocates the cell storage and resets every layer to its default, [b]even when the new rectangle equals the old one[/b]: afterwards the grid holds nothing, and every cell is impassable until costs are ingested again.
+		</member>
+		<member name="solid_codes" type="PackedByteArray" setter="set_solid_codes" getter="get_solid_codes" default="PackedByteArray(0)">
+			The cost codes that mean a cell cannot be entered at all. Defaults to [code]0[/code] alone, so a cell nobody has described yet is impassable.
+			Folding impassability into the cost byte, rather than keeping a layer of its own, is what lets a project ingest its grid exactly as it arrives: a separate layer would force a translation pass over every cell of every window.
+		</member>
+	</members>
+	<constants>
+		<constant name="OUTCOME_NOT_RUN" value="0" enum="SearchOutcome">
+			No search has run yet on this pathfinder.
+		</constant>
+		<constant name="OUTCOME_FOUND" value="1" enum="SearchOutcome">
+			The most recent search found a complete route. Note that the route is empty when the two endpoints were the same cell.
+		</constant>
+		<constant name="OUTCOME_UNREACHABLE" value="2" enum="SearchOutcome">
+			The most recent search proved there is no route: an endpoint was impassable, outside [member region], or in [method get_point_path_avoiding] the destination was blocked for that search; or everything reachable was searched without arriving.
+		</constant>
+		<constant name="OUTCOME_BUDGET_EXCEEDED" value="3" enum="SearchOutcome">
+			The most recent search spent all of [member node_budget] without either arriving or proving the destination unreachable. The destination may still be reachable; this search could not afford to find out.
+		</constant>
+		<constant name="BARRIER_NONE" value="0" enum="SideBarrier" is_bitfield="true">
+			No side of the cell carries a barrier.
+		</constant>
+		<constant name="BARRIER_LEFT" value="1" enum="SideBarrier" is_bitfield="true">
+			A barrier along the cell's left-hand edge, blocking movement to and from the cell to its left. Equal to [code]1 &lt;&lt; SIDE_LEFT[/code].
+		</constant>
+		<constant name="BARRIER_TOP" value="2" enum="SideBarrier" is_bitfield="true">
+			A barrier along the cell's top edge, blocking movement to and from the cell above it. Equal to [code]1 &lt;&lt; SIDE_TOP[/code].
+		</constant>
+		<constant name="BARRIER_RIGHT" value="4" enum="SideBarrier" is_bitfield="true">
+			A barrier along the cell's right-hand edge, blocking movement to and from the cell to its right. Equal to [code]1 &lt;&lt; SIDE_RIGHT[/code].
+		</constant>
+		<constant name="BARRIER_BOTTOM" value="8" enum="SideBarrier" is_bitfield="true">
+			A barrier along the cell's bottom edge, blocking movement to and from the cell below it. Equal to [code]1 &lt;&lt; SIDE_BOTTOM[/code].
+		</constant>
+	</constants>
+</class>
