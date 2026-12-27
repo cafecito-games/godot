@@ -45,10 +45,13 @@
 #include "core/os/os.h"
 #include "core/version.h"
 
+#include <initializer_list>
+
 namespace {
 template <typename... T>
 Array make_operands(const T &...p_values) {
-	return Array{ p_values... };
+	// A single Array operand must stay nested. Array{ array } can select the copy constructor.
+	return Array(std::initializer_list<Variant>{ p_values... });
 }
 struct AOTPlan {
 	String output;
