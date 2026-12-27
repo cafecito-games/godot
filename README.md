@@ -155,6 +155,16 @@ To turn one into a portable kit:
 task package:relink-kit -- --manifest bin/<name>.relink.json
 ```
 
+Linux x86_64 releases use Clang and LLD. To reproduce the release toolchain
+locally, install `clang` and `lld` and pass both flags to the editor or template
+build. SCons adds `.llvm` to the binary and manifest names. The published tarballs
+keep the original executable names.
+
+```bash
+task build:template-release -- --extra-flag use_llvm=yes --extra-flag linker=lld
+task package:relink-kit -- --manifest bin/godot.linuxbsd.template_release.x86_64.llvm.relink.json
+```
+
 Apple LibGodot SDK slices (macOS dylibs + iOS static libraries):
 
 ```bash

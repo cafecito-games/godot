@@ -1,4 +1,4 @@
-"""Guard the build and packaging steps required for native crash symbolication.
+"""Guard release toolchains, packaging and native crash symbolication.
 
 Relink Kits must contain engine DWARF from compilation. Each final Windows
 link needs its own companion, even when both links use the same kit.
@@ -44,6 +44,18 @@ def _build_invocations(job_body: str) -> list[str]:
     """Return each `cafecito-build build` command in a job, backslash joins resolved."""
     joined = re.sub(r"\\\n\s*", " ", job_body)
     return [line.strip() for line in joined.splitlines() if re.search(r"cafecito-build build(?!-)", line)]
+
+
+class LinuxReleaseWorkflowTest(unittest.TestCase):
+    def test_editor_and_template_kits_use_clang_and_lld(self) -> None:
+        jobs = _job_blocks(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+        for job in ("build-linux-editor", "build-linux"):
+            with self.subTest(job=job):
+                body = jobs[job]
+                (build,) = _build_invocations(body)
+                self.assertIn("--extra-flag use_llvm=yes", build)
+                self.assertIn("--extra-flag linker=lld", build)
+                self.assertRegex(body, r'--manifest "bin/[^"]+\.llvm\.relink\.json"')
 
 
 class ReleaseWorkflowDebugSymbolsTest(unittest.TestCase):
