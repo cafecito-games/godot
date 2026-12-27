@@ -887,6 +887,7 @@ jobs:
             --extra-flag "cache_limit=${SCONS_CACHE_LIMIT_GIB}"
           binary="godot.linuxbsd.editor.x86_64"
           strip -o "bin/$binary" "bin/$binary.llvm"
+          python3 cafecito/tests/check_aot_plan.py "bin/$binary"
           tar czf "release-out/godot_linux_editor.x86_64.tar.gz" -C bin "$binary"
           uv run --project cafecito cafecito-build package-relink-kit \
             --manifest "bin/$binary.llvm.relink.json" \
