@@ -133,6 +133,29 @@ private:
 	// Traversability layer, one bit per cell, set meaning traversable.
 	LocalVector<uint64_t> traversable_words;
 
+	// Reachability. The labeling is derived state: it is rebuilt from the
+	// solidity and barrier layers on the first query after either of them
+	// changes, and never serialized or persisted. Exactly one of the two label
+	// vectors holds it once built.
+	//
+	// A label is tried in 16 bits first. A floor's components are counted in
+	// handfuls, but the labeling is sized by the region and held for the
+	// object's lifetime, so the width of one element is 2 against 4 bytes per
+	// cell of resident memory. The narrow pass gives up rather than wrapping: a
+	// wrapped label would merge two unconnected regions and make `is_reachable`
+	// answer yes across a wall, which is the one answer it must never get wrong.
+	struct ComponentRun {
+		int32_t left = 0;
+		int32_t right = 0;
+	};
+	static constexpr int32_t NO_COMPONENT = 0;
+	static constexpr int32_t MAX_NARROW_COMPONENT_LABEL = 0xFFFF;
+	static constexpr int32_t MAX_COMPONENT_LABEL = INT32_MAX;
+	mutable LocalVector<uint16_t> narrow_components;
+	mutable LocalVector<int32_t> wide_components;
+	mutable LocalVector<ComponentRun> component_frontier;
+	mutable bool components_stale = true;
+
 	// Searching.
 	int32_t node_budget = 0;
 	SearchOutcome last_search_outcome = OUTCOME_NOT_RUN;
@@ -177,10 +200,25 @@ private:
 		if (slot == p_code) {
 			return;
 		}
+		// Only a change that crosses the solidity boundary can alter which cells
+		// are connected to which. Retuning what a cell costs to walk does not, so
+		// a window of pure cost edits must not throw the labeling away.
+		if (solid_table[slot] != solid_table[p_code]) {
+			_invalidate_components();
+		}
 		code_histogram[slot]--;
 		code_histogram[p_code]++;
 		slot = p_code;
 		min_step_cost_dirty = true;
+	}
+
+	_FORCE_INLINE_ void _write_barrier_mask(int32_t p_flat_index, uint8_t p_mask) {
+		uint8_t &slot = barrier_masks[p_flat_index];
+		if (slot == p_mask) {
+			return;
+		}
+		slot = p_mask;
+		_invalidate_components();
 	}
 
 	_FORCE_INLINE_ bool _is_traversable_unchecked(int32_t p_flat_index) const {
@@ -216,6 +254,17 @@ private:
 	void _expand_neighbors(int32_t p_current_index, int32_t p_goal_index, const Vector2i &p_goal_local, double p_current_cost, bool p_has_blocked);
 
 	bool _validate_window(const Rect2i &p_window, int64_t p_length, const char *p_what) const;
+
+	_FORCE_INLINE_ void _invalidate_components() { components_stale = true; }
+	void _ensure_components() const;
+	template <typename Label>
+	bool _flood_components(LocalVector<Label> &r_labels, int32_t p_max_label) const;
+	_FORCE_INLINE_ int32_t _component_at(int32_t p_flat_index) const {
+		if (!narrow_components.is_empty()) {
+			return narrow_components[p_flat_index];
+		}
+		return wide_components[p_flat_index];
+	}
 
 protected:
 	static void _bind_methods();
@@ -265,6 +314,10 @@ public:
 
 	PackedVector2Array get_point_path(const Vector2i &p_from, const Vector2i &p_to);
 	PackedVector2Array get_point_path_avoiding(const Vector2i &p_from, const Vector2i &p_to, const PackedVector2Array &p_blocked_cells);
+
+	// Reachability.
+	int32_t get_point_component(const Vector2i &p_point) const;
+	bool is_reachable(const Vector2i &p_from, const Vector2i &p_to) const;
 
 	SearchOutcome get_last_search_outcome() const;
 	int64_t get_last_nodes_expanded() const;

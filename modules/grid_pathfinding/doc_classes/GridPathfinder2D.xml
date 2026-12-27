@@ -10,6 +10,7 @@
 		- A cell's cost is one byte, resolved through [member cost_denominator], and impassability is one of those byte values rather than a separate layer. See [member solid_codes].
 		- Whole windows of cells are ingested at once, with no per-cell call and no rebuild step. See [method update_cost_codes].
 		- A search can be capped at [member node_budget] expansions, and reports whether it ran out of budget or proved the destination unreachable. See [method get_last_search_outcome].
+		- [method is_reachable] answers whether a destination is walled off without searching at all, which is what turns a budget-spending rejection into a comparison of two integers.
 		- A cell can be marked as somewhere a route may end but never pass through. See [method set_point_traversable].
 		- The search is deterministic, including which of several equally cheap routes it returns, so its output can be held to a fixture or matched against another implementation.
 		Movement is four-directional, never diagonal.
@@ -90,6 +91,16 @@
 				Returns the cost code stored for a cell. See [method set_point_cost_code].
 			</description>
 		</method>
+		<method name="get_point_component" qualifiers="const">
+			<return type="int" />
+			<param index="0" name="point" type="Vector2i" />
+			<description>
+				Returns the connected-component label of [param point] over the static grid — cell solidity and edge barriers, ignoring the per-search blocked set and [method set_point_traversable]. Two cells carry the same non-zero label exactly when a walk between them exists, whatever is standing in the way right now.
+				Returns [code]0[/code] for a cell that belongs to no component: one that is out of bounds, one whose cost code is named in [member solid_codes], and every cell of a region with no cells in it. A label of [code]0[/code] is not proof of disconnection on an unusable region, so check [member region] rather than reading a zero as an answer.
+				The labeling is derived state, rebuilt from the solidity and barrier layers on the first query after either of them changes, and at most once per such change. Retuning what a cell costs to walk does not change which cells are connected, so a window of pure cost edits does not discard it. Labels are not stable across rebuilds: compare them within one labeling, never store one.
+				The rebuild walks the whole region, so the first query after an edit costs about as much as ingesting the region once. It pays for itself when many questions follow one edit, which is the usual shape — and against a search that would otherwise spend its whole budget proving a sealed destination unreachable, it pays for itself immediately.
+			</description>
+		</method>
 		<method name="get_point_path">
 			<return type="PackedVector2Array" />
 			<param index="0" name="from" type="Vector2i" />
@@ -140,6 +151,16 @@
 			<param index="0" name="point" type="Vector2i" />
 			<description>
 				Returns [code]true[/code] when a cell lies inside [member region].
+			</description>
+		</method>
+		<method name="is_reachable" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="from" type="Vector2i" />
+			<param index="1" name="to" type="Vector2i" />
+			<description>
+				Returns [code]true[/code] when a walk between [param from] and [param to] exists across the static grid, by comparing the two labels [method get_point_component] gives. A cell that belongs to no component is reachable from nothing, itself included: there is no walk that starts on a solid cell at all.
+				This is the cheap half of an expensive question. A destination sealed behind a wall forces [method get_point_path] to spend the entire [member node_budget] proving it cannot be reached; this answers the same thing without expanding a single cell. It is deliberately not consulted by [method get_point_path], which keeps its expansion order exactly as recorded — call it yourself before searching when a destination may be enclosed.
+				It ignores per-search blocking, so it answers about the terrain and not about who is standing on it: a [code]true[/code] means the route is not walled off, not that it is clear this instant. The error is one-directional and deliberate — a [code]false[/code] is final, while a [code]true[/code] may still fail to find a route through a crowd.
 			</description>
 		</method>
 		<method name="is_point_solid" qualifiers="const">
