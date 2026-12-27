@@ -167,7 +167,17 @@ public:
 };
 
 class PackedSourcePCK : public PackSource {
+#ifdef TOOLS_ENABLED
+	// Non-null only on the isolated source used by the offline inspector.
+	Vector<String> *verified_assets = nullptr;
+	HashSet<String> pending_assets;
+#endif
+
 public:
+#ifdef TOOLS_ENABLED
+	explicit PackedSourcePCK(Vector<String> *r_assets = nullptr) :
+			verified_assets(r_assets) {}
+#endif
 	virtual bool try_open_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key = Vector<uint8_t>()) override;
 	virtual Ref<FileAccess> get_file(const String &p_path, PackedData::PackedFile *p_file, const Vector<uint8_t> &p_decryption_key = Vector<uint8_t>()) override;
 };

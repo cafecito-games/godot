@@ -32,8 +32,10 @@
 
 TEST_FORCE_LINK(test_pck_packer)
 
+#include "core/crypto/crypto_core.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h"
 #ifdef MINIZIP_ENABLED
 #include "core/io/file_access_zip.h"
@@ -44,6 +46,116 @@ TEST_FORCE_LINK(test_pck_packer)
 #include "tests/test_utils.h"
 
 namespace TestPCKPacker {
+
+#ifdef TOOLS_ENABLED
+TEST_CASE("[PCKPacker] Offline sparse inspection verifies the complete encrypted tree") {
+	Error err;
+	Ref<DirAccess> dir = DirAccess::create_temp("sparse_audit", false, &err);
+	REQUIRE(dir.is_valid());
+	const String root = dir->get_current_dir();
+	const String index = root.path_join("assets.sparsepck");
+	const String salt = String("x").repeat(32);
+	const String first = root.path_join(("res://one.gdb" + salt).sha256_text());
+	const String second = root.path_join(("res://two.bin" + salt).sha256_text());
+	Vector<uint8_t> key;
+	key.resize(32);
+	key.fill(42);
+	auto encrypted = [&](Ref<FileAccess> p_base) {
+		Ref<FileAccessEncrypted> writer;
+		writer.instantiate();
+		REQUIRE(writer->open_and_parse(p_base, key, FileAccessEncrypted::MODE_WRITE_AES256, false) == OK);
+		return writer;
+	};
+	auto fixture = [&](const String &p_name = "two.bin", uint32_t p_flags = PACK_FILE_ENCRYPTED, uint64_t p_offset = 0) {
+		Ref<FileAccess> file = FileAccess::open(index, FileAccess::WRITE);
+		file->store_32(PACK_HEADER_MAGIC);
+		file->store_32(PACK_FORMAT_VERSION_V4);
+		file->store_32(4);
+		file->store_32(0);
+		file->store_32(0);
+		file->store_32(PACK_DIR_ENCRYPTED | PACK_REL_FILEBASE | PACK_SPARSE_BUNDLE);
+		file->store_64(0);
+		file->store_64(104);
+		file->store_string(salt);
+		for (int i = 0; i < 8; i++) {
+			file->store_32(0);
+		}
+		file->store_32(2);
+		Ref<FileAccessEncrypted> directory = encrypted(file);
+		for (int i = 0; i < 2; i++) {
+			const Vector<uint8_t> data = String(i ? "abcd" : "1234").to_utf8_buffer();
+			encrypted(FileAccess::open(i ? second : first, FileAccess::WRITE))->store_buffer(data.ptr(), data.size());
+			uint8_t checksum[16];
+			REQUIRE(CryptoCore::md5(data.ptr(), data.size(), checksum) == OK);
+			const String path = i ? p_name : String("one.gdb");
+			const int padded = (path.length() + 3) & ~3;
+			directory->store_32(padded);
+			directory->store_string(path);
+			for (int j = path.length(); j < padded; j++) {
+				directory->store_8(0);
+			}
+			directory->store_64(p_offset);
+			directory->store_64(data.size());
+			directory->store_buffer(checksum, 16);
+			directory->store_32(p_flags);
+		}
+	};
+	auto inspect = [&]() {
+		Vector<String> assets;
+		PackedSourcePCK source(&assets);
+		PackedData *packs = PackedData::get_singleton();
+		bool ok = source.try_open_pack(index, false, 0, key);
+		for (const String &path : packs->get_file_paths()) {
+			ok = ok && packs->try_open_path("res://" + path, key).is_valid();
+		}
+		packs->clear();
+		return ok && assets.size() == 2 && assets.has(first.get_file()) && assets.has(second.get_file());
+	};
+	fixture();
+	REQUIRE(inspect());
+	REQUIRE(inspect());
+	ERR_PRINT_OFF;
+	for (const char *path : { "one.gdb", "../two.bin", "d/../two.bin", "res://two.bin", "/two.bin", "d//two.bin", "d\\two.bin" }) {
+		fixture(path);
+		CHECK_FALSE(inspect());
+	}
+	for (uint32_t flags : { 0u, 3u, 5u }) {
+		fixture("two.bin", flags);
+		CHECK_FALSE(inspect());
+	}
+	fixture("two.bin", PACK_FILE_ENCRYPTED, 1);
+	CHECK_FALSE(inspect());
+	for (int offset : { 0, 4, 20, 24, 32, 40, 72, 104, 132 }) {
+		fixture();
+		Ref<FileAccess> edit = FileAccess::open(index, FileAccess::READ_WRITE);
+		edit->seek(offset);
+		edit->store_32(0xffffffff);
+		edit.unref();
+		CHECK_FALSE(inspect());
+	}
+	fixture();
+	FileAccess::open(root.path_join(".extra"), FileAccess::WRITE).unref();
+	CHECK_FALSE(inspect());
+	dir->remove(".extra");
+	dir->rename(first, first + ".tmp");
+	dir->rename(second, first);
+	dir->rename(first + ".tmp", second);
+	CHECK_FALSE(inspect());
+	dir->remove(second);
+	CHECK_FALSE(inspect());
+	if (dir->create_link(first, second) == OK) {
+		CHECK_FALSE(inspect());
+		dir->remove(second);
+	}
+	fixture();
+	FileAccess::open(second, FileAccess::WRITE)->store_32(1);
+	CHECK_FALSE(inspect());
+	fixture();
+	FileAccess::open(index, FileAccess::WRITE)->store_32(1);
+	CHECK_FALSE(inspect());
+	ERR_PRINT_ON;
+}
+#endif
 
 TEST_CASE("[PCKPacker] Protected export fails before opening the destination without a provider") {
 	if (CafecitoSecurity::force_encrypt_pck_directory()) {

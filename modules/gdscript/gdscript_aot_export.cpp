@@ -314,7 +314,12 @@ Error GDScriptAOTExport::inspect(const String &p_path, const String &p_report) {
 	PackedData *packs = PackedData::get_singleton();
 	ERR_FAIL_COND_V(!p_path.is_absolute_path() || !p_report.is_absolute_path() || FileAccess::exists(p_report), ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(!packs->get_file_paths().is_empty(), ERR_ALREADY_IN_USE);
-	ERR_FAIL_COND_V(packs->add_pack(p_path, false, 0) != OK, ERR_FILE_CORRUPT);
+	Vector<String> assets;
+	PackedSourcePCK source(&assets);
+	struct ResetPack {
+		~ResetPack() { PackedData::get_singleton()->clear(); }
+	} reset_pack;
+	ERR_FAIL_COND_V(!source.try_open_pack(p_path, false, 0), ERR_FILE_CORRUPT);
 	Array paths;
 	Dictionary scripts;
 	const auto *profile = CafecitoExtensions::bytecode_profile;
@@ -348,7 +353,23 @@ Error GDScriptAOTExport::inspect(const String &p_path, const String &p_report) {
 	summary["profile"] = String::hex_encode_buffer(profile->id, sizeof(profile->id));
 	summary["paths"] = paths;
 	summary["scripts"] = scripts;
-	Ref<FileAccess> out = FileAccess::open(p_report, FileAccess::WRITE);
-	ERR_FAIL_COND_V(!out.is_valid() || !out->store_string(JSON::stringify(summary)), ERR_FILE_CANT_WRITE);
+	if (!assets.is_empty()) {
+		ERR_FAIL_COND_V(assets.size() != paths.size() || p_report.simplify_path().get_base_dir() == p_path.simplify_path().get_base_dir(), ERR_INVALID_DATA);
+		assets.sort();
+		summary["assets"] = assets;
+	}
+	Ref<DirAccess> dir = DirAccess::open(p_report.get_base_dir());
+	const String temporary = p_report + ".partial";
+	ERR_FAIL_COND_V(dir.is_null() || dir->is_link(p_report) || dir->is_link(temporary) || dir->file_exists(temporary), ERR_FILE_CANT_WRITE);
+	Ref<FileAccess> out = FileAccess::open(temporary, FileAccess::WRITE);
+	ERR_FAIL_COND_V(out.is_null(), ERR_FILE_CANT_WRITE);
+	const bool written = out->store_string(JSON::stringify(summary));
+	out->flush();
+	const bool success = written && out->get_error() == OK;
+	out.unref();
+	if (!success || dir->file_exists(p_report) || dir->is_link(p_report) || dir->rename(temporary, p_report) != OK) {
+		dir->remove(temporary);
+		return ERR_FILE_CANT_WRITE;
+	}
 	return OK;
 }
