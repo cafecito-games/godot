@@ -216,7 +216,62 @@ PackedData::~PackedData() {
 
 //////////////////////////////////////////////////////////////////
 
+#ifdef TOOLS_ENABLED
+static String sparse_asset_name(const String &p_path, const String &p_salt) {
+	return (p_path.simplify_path() + p_salt).sha256_text();
+}
+
+// FileAccessEncrypted without magic. Check the complete frame before the reader
+// sizes its buffer. Sparse files contain exactly one frame, with no pack padding.
+static bool audit_encrypted_frame(const Ref<FileAccess> &p_file, const PackedData::PackedFile *p_entry = nullptr) {
+	const uint64_t start = p_file->get_position();
+	if (start > p_file->get_length() || p_file->get_length() - start < 40) {
+		return false;
+	}
+	uint8_t checksum[16];
+	p_file->get_buffer(checksum, 16);
+	const uint64_t size = p_file->get_64();
+	p_file->seek(start);
+	return size <= INT32_MAX - 15 && p_file->get_length() - start == 40 + ((size + 15) & ~uint64_t(15)) &&
+			(!p_entry || (size == p_entry->size && memcmp(checksum, p_entry->md5, 16) == 0));
+}
+
+static bool audit_sparse_tree(const String &p_index, int p_count, HashSet<String> &r_assets) {
+	const String root = p_index.get_base_dir();
+	Ref<DirAccess> dir = DirAccess::open(root);
+	if (dir.is_null() || dir->is_link(root) || p_index.get_file() != "assets.sparsepck") {
+		return false;
+	}
+	dir->set_include_hidden(true);
+	if (dir->list_dir_begin() != OK) {
+		return false;
+	}
+	bool index = false;
+	for (String name = dir->get_next(); !name.is_empty(); name = dir->get_next()) {
+		if (name == "." || name == "..") {
+			continue;
+		}
+		if (dir->current_is_dir() || dir->is_link(name) || !FileAccess::exists(root.path_join(name))) {
+			return false;
+		}
+		if (name == p_index.get_file()) {
+			index = true;
+		} else {
+			r_assets.insert(name);
+		}
+	}
+	return index && r_assets.size() == uint32_t(p_count);
+}
+#endif
+
 bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key) {
+#ifdef TOOLS_ENABLED
+	const bool audit = verified_assets != nullptr;
+	if (audit) {
+		Ref<DirAccess> dir = DirAccess::open(p_path.get_base_dir());
+		ERR_FAIL_COND_V(!p_path.is_absolute_path() || dir.is_null() || dir->is_link(p_path) || !FileAccess::exists(p_path) || FileAccess::get_size(p_path) < 40, false);
+	}
+#endif
 	String resolved_pack_path = p_path;
 	const bool is_packed_file = PackedData::get_singleton() != nullptr && !PackedData::get_singleton()->is_disabled() && PackedData::get_singleton()->has_path(p_path);
 	if (!p_path.is_empty() && p_path.is_relative_path() && !is_packed_file && OS::get_singleton() != nullptr) {
@@ -317,8 +372,9 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	bool rel_filebase = (pack_flags & PACK_REL_FILEBASE); // Note: Always enabled for V3.
 	bool sparse_bundle = (pack_flags & PACK_SPARSE_BUNDLE);
 #ifdef TOOLS_ENABLED
-	const bool audit = OS::get_singleton()->get_cmdline_args().find("--aot-inspect") != nullptr;
-	ERR_FAIL_COND_V(audit && (!enc_directory || sparse_bundle || !pck_start_pos), false);
+	const bool sparse_audit = audit && sparse_bundle;
+	ERR_FAIL_COND_V(audit && (!enc_directory || (!sparse_bundle && !pck_start_pos)), false);
+	ERR_FAIL_COND_V(sparse_audit && (version != PACK_FORMAT_VERSION_V4 || pck_start_pos != 0 || pack_flags != (PACK_DIR_ENCRYPTED | PACK_REL_FILEBASE | PACK_SPARSE_BUNDLE)), false);
 #endif
 	String salt;
 
@@ -333,6 +389,17 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		if (sparse_bundle && enc_directory && version == PACK_FORMAT_VERSION_V4) {
 			// V4: Read encrypted directory salt.
 			Vector<uint8_t> salt_data = f->get_buffer(32);
+#ifdef TOOLS_ENABLED
+			if (sparse_audit) {
+				ERR_FAIL_COND_V(file_base != 0 || dir_offset != 104 || f->get_length() < dir_offset + 4 || salt_data.size() != 32, false);
+				for (uint8_t byte : salt_data) {
+					ERR_FAIL_COND_V(byte == 0 || byte == 255, false);
+				}
+				for (int i = 0; i < 8; i++) {
+					ERR_FAIL_COND_V(f->get_32() != 0, false);
+				}
+			}
+#endif
 			salt.append_latin1(Span((const char *)salt_data.ptr(), salt_data.size()));
 		}
 		f->seek(dir_offset);
@@ -345,6 +412,10 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 
 	// Read directory.
 	int file_count = f->get_32();
+#ifdef TOOLS_ENABLED
+	ERR_FAIL_COND_V(audit && file_count <= 0, false);
+	ERR_FAIL_COND_V(sparse_audit && (!audit_encrypted_frame(f) || !audit_sparse_tree(p_path, file_count, pending_assets)), false);
+#endif
 	if (enc_directory) {
 		Ref<FileAccessEncrypted> fae;
 		fae.instantiate();
@@ -375,7 +446,13 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	}
 
 	for (int i = 0; i < file_count; i++) {
+#ifdef TOOLS_ENABLED
+		ERR_FAIL_COND_V(audit && (f->get_position() > f->get_length() || f->get_length() - f->get_position() < 44), false);
+#endif
 		uint32_t sl = f->get_32();
+#ifdef TOOLS_ENABLED
+		ERR_FAIL_COND_V(audit && (!sl || sl % 4 || sl >= INT32_MAX || sl > f->get_length() - f->get_position() - 36), false);
+#endif
 		CharString cs;
 		cs.resize_uninitialized(sl + 1);
 		f->get_buffer((uint8_t *)cs.ptr(), sl);
@@ -389,7 +466,17 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		uint32_t flags = f->get_32();
 
 #ifdef TOOLS_ENABLED
-		ERR_FAIL_COND_V_MSG(audit && (flags != PACK_FILE_ENCRYPTED || PackedData::get_singleton()->has_path(path)), false, "Expected a unique encrypted file: " + path);
+		ERR_FAIL_COND_V(audit && (flags != PACK_FILE_ENCRYPTED || PackedData::get_singleton()->has_path(path)), false);
+		if (sparse_audit) {
+			const CharString encoded = path.utf8();
+			ERR_FAIL_COND_V(ofs != 0 || path.is_empty() || path.is_absolute_path() || path.contains_char(':') ||
+							path.contains_char('\\') || path == "." || path.ends_with("/") || path.simplify_path() != path || path == ".." || path.begins_with("../") ||
+							encoded.length() > int(sl) || int(sl) - encoded.length() > 3 || memcmp(cs.ptr(), encoded.ptr(), encoded.length()) != 0,
+					false);
+			for (int j = encoded.length(); j < int(sl); j++) {
+				ERR_FAIL_COND_V(cs[j] != 0, false);
+			}
+		}
 #endif
 		if (flags & PACK_FILE_REMOVAL) { // The file was removed.
 			PackedData::get_singleton()->remove_path(path);
@@ -398,10 +485,33 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		}
 	}
 
+#ifdef TOOLS_ENABLED
+	ERR_FAIL_COND_V(sparse_audit && (f->get_position() != f->get_length() || PackedData::get_singleton()->get_file_paths().size() != uint32_t(file_count)), false);
+#endif
 	return true;
 }
 
 Ref<FileAccess> PackedSourcePCK::get_file(const String &p_path, PackedData::PackedFile *p_file, const Vector<uint8_t> &p_decryption_key) {
+#ifdef TOOLS_ENABLED
+	if (verified_assets && p_file->bundle) {
+		const String name = sparse_asset_name(p_path, p_file->salt);
+		ERR_FAIL_COND_V(!pending_assets.erase(name), Ref<FileAccess>());
+		Ref<FileAccess> raw = FileAccess::open(p_file->pack.get_base_dir().path_join(name), FileAccess::READ | FileAccess::SKIP_PACK);
+		ERR_FAIL_COND_V(raw.is_null() || !audit_encrypted_frame(raw, p_file), Ref<FileAccess>());
+		Vector<uint8_t> key = p_decryption_key;
+		if (key.is_empty()) {
+			key.resize(32);
+			memcpy(key.ptrw(), script_encryption_key, 32);
+		}
+		// The reader verifies the plaintext against the frame checksum, which
+		// audit_encrypted_frame has already matched to the encrypted directory.
+		Ref<FileAccessEncrypted> decoded;
+		decoded.instantiate();
+		ERR_FAIL_COND_V(decoded->open_and_parse(raw, key, FileAccessEncrypted::MODE_READ, false) != OK, Ref<FileAccess>());
+		verified_assets->push_back(name);
+		return decoded;
+	}
+#endif
 	Ref<FileAccess> file(memnew(FileAccessPack(p_path, *p_file, p_decryption_key)));
 
 	if (PackedData::get_singleton()->has_delta_patches(p_path)) {
@@ -559,7 +669,7 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
 		String path_to_load = simplified_path;
 #ifdef TOOLS_ENABLED
 		if (!pf.salt.is_empty()) {
-			path_to_load = pf.pack.get_base_dir().path_join((simplified_path + pf.salt).sha256_text());
+			path_to_load = pf.pack.get_base_dir().path_join(sparse_asset_name(simplified_path, pf.salt));
 		} else {
 			path_to_load = pf.pack.get_base_dir().path_join(simplified_path.replace("res://", ""));
 		}

@@ -376,6 +376,68 @@ TEST_SUITE("[Modules][GDScript][Bytecode]") {
 		CHECK(error.error == Callable::CallError::CALL_ERROR_INVALID_ARGUMENT);
 	}
 
+#ifdef TOOLS_ENABLED
+	TEST_CASE("Abstract initialization binds code and symbols independently of table indices") {
+		const String path = "res://test_bytecode_inline.gd";
+		auto inspect = [&](const Ref<GDScript> &p_script) {
+			Array records;
+			String error;
+			const Error status = GDScriptBytecodeLoader::inspect(export_script_bytes(p_script), path, records, &error);
+			REQUIRE_MESSAGE(status == OK, error.utf8().get_data());
+			for (const Dictionary row : records) {
+				if (String(row["member"]) == "sample") {
+					return row;
+				}
+			}
+			return Dictionary();
+		};
+		auto source = [](const String &p_expression, const String &p_extra = "") {
+			return "@abstract\nextends RefCounted\n" + p_extra + "func left():\n\treturn 1\nfunc right():\n\treturn 2\n@abstract func sample(value = " + p_expression + ") -> void\n";
+		};
+		for (const String &expression : { String("7"), String("left()"), String("[1, 2]") }) {
+			Ref<GDScript> script = compile_source(source(expression));
+			GDScriptFunction *fn = script->get_member_functions()["sample"];
+			Dictionary expected;
+			REQUIRE(GDScriptBytecodeExporter::abstract_initialization(fn, expected) == OK);
+			const Dictionary row = inspect(script);
+			CHECK(bool(row["abstract"]));
+			CHECK(row["signature"] == GDScriptAOT::signature(fn, path + "::sample"));
+			CHECK(int(row["defaults"]) == 1);
+			CHECK(row["initialization"] == expected["digest"]);
+			for (const char *key : { "words", "constants", "names", "jumps" }) {
+				CHECK(row[key] == expected[key]);
+			}
+			const Dictionary reordered = inspect(compile_source(source(expression, "const OTHER = 3\n")));
+			CHECK(row["initialization"] == reordered["initialization"]);
+		}
+		for (const auto &pair : { Pair<String, String>("7", "8"), Pair<String, String>("left()", "right()") }) {
+			const Dictionary left = inspect(compile_source(source(pair.first)));
+			const Dictionary right = inspect(compile_source(source(pair.second)));
+			CHECK(left["words"] == right["words"]);
+			CHECK(left["initialization"] != right["initialization"]);
+		}
+		const Dictionary concrete = inspect(compile_source("extends RefCounted\nfunc sample(value = 7) -> void:\n\tpass\n"));
+		CHECK_FALSE(bool(concrete["abstract"]));
+		CHECK_FALSE(concrete.has("initialization"));
+		// An added body with a forged flag must be measured in full, and
+		// cannot be accepted as the compiler's initializer-only declaration.
+		Ref<GDScript> extra = compile_source("extends RefCounted\nfunc sample(value = 7) -> void:\n\tprint(value)\n");
+		GDScriptFunction *extra_fn = extra->get_member_functions()["sample"];
+		GDScriptBytecodeTestAccessor::mutable_method_info(extra_fn).flags |= METHOD_FLAG_VIRTUAL_REQUIRED;
+		CHECK(inspect(extra)["initialization"] != inspect(compile_source(source("7")))["initialization"]);
+		Ref<GDScript> malformed = compile_source(source("7"));
+		GDScriptFunction *fn = malformed->get_member_functions()["sample"];
+		GDScriptBytecodeTestAccessor::mutable_method_info(fn).default_arguments.clear();
+		Array records;
+		CHECK(GDScriptBytecodeLoader::inspect(export_script_bytes(malformed), path, records, nullptr) != OK);
+		Dictionary invalid;
+		ERR_PRINT_OFF;
+		CHECK(GDScriptBytecodeExporter::abstract_initialization(fn, invalid) != OK);
+		CHECK(GDScriptBytecodeExporter::abstract_initialization(extra_fn, invalid) != OK);
+		ERR_PRINT_ON;
+	}
+#endif
+
 	TEST_CASE("Private bytecode profiles round-trip and reject mismatched headers") {
 		Ref<GDScript> script = compile_source("extends RefCounted\nfunc ping() -> int:\n\treturn 42\n");
 		const Vector<uint8_t> plain = export_script_bytes(script);
